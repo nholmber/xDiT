@@ -252,6 +252,18 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             eps = attn.norm_q.eps if attn.norm_q.eps is not None else torch.finfo(torch.float32).eps
             # Wan's prep: RMSNorm across all heads, interleaved RoPE, the projection's bias
             # and the profile's Q/K Hadamard.
+            from xfuser.model_executor.layers.monokernel import POST_ATTN_MONO, SDMA_OUTPUT_OVERLAP
+
+            out = attn.to_out[0]
+            if POST_ATTN_MONO and hasattr(out, "weight_packed_host"):
+                # The post-attention monokernel: the output exchange and the output projection, bias included.
+                hidden_states = torch.ops.xfuser.monokernel_attention_projected(
+                    x_quantized, x_scale, weight, weight_scale, qkv.bias, attn.norm_q.weight, attn.norm_k.weight,
+                    cos_pairs, sin_pairs, attn.heads, "rms_across_heads", "interleaved",
+                    hadamard_placement == "preprocess", eps, valid_kv_len, get_fused_a2a_profile(), x_2d.shape[0],
+                    qkv.in_features, mono_gemm, out.weight_packed_host, out.weight_scale_host, out.bias,
+                )
+                return attn.to_out[1](hidden_states.to(activation_dtype))
             output = torch.ops.xfuser.monokernel_attention(
                 x_quantized,
                 x_scale,
@@ -273,7 +285,8 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
                 qkv.in_features,
                 mono_gemm,
             )
-            output = _ft_c_output_all_to_all(output.transpose(1, 2)).transpose(1, 2)
+            if not SDMA_OUTPUT_OVERLAP:  # with the overlap the op already ran the output all-to-all
+                output = _ft_c_output_all_to_all(output.transpose(1, 2)).transpose(1, 2)
             return self._finish_attention(attn, output, activation_dtype)
 
         epilogue_prep = (

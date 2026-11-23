@@ -19,6 +19,14 @@ from xfuser.logger import init_logger
 logger = init_logger(__name__)
 
 MONOKERNEL = os.environ.get("XFUSER_MONOKERNEL", "") in ("1", "2")
+# XDIT_SDMA_OUTPUT_A2A=2: the op also runs the output all-to-all, overlapped with the attention by head group
+# (core/distributed/sdma/output_a2a.py), and returns [1, rows, heads, 128].
+SDMA_OUTPUT_OVERLAP = os.environ.get("XDIT_SDMA_OUTPUT_A2A", "0") == "2"
+SDMA_OUTPUT_GROUPS = int(os.environ.get("XDIT_SDMA_OUTPUT_GROUPS", "5"))
+# XDIT_POST_ATTN_MONO=1: the post-attention monokernel (core/distributed/sdma/post_attn.py): the attention by head, each
+# head quantized to MXFP6 and pushed to its rows' owners on the SDMA engines, and the output projection as one persistent
+# A6W6 GEMM that consumes them as they land (xfuser::monokernel_attention_projected).
+POST_ATTN_MONO = MONOKERNEL and os.environ.get("XDIT_POST_ATTN_MONO", "0") == "1"
 # Q/K Hadamard placements the GEMM epilogue reproduces; others take the Attention A2A path.
 MONOKERNEL_HADAMARD = ("preprocess", "none")
 try:
@@ -104,36 +112,11 @@ def _columns(weight_scale, bias, norm_q_weight, norm_k_weight, heads, hadamard, 
     return columns
 
 
-@torch.library.custom_op("xfuser::monokernel_attention", mutates_args=(), tags=_HOST_STATE)
-def monokernel_attention(
-    x_quantized: torch.Tensor,
-    x_scale: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    norm_q_weight: Optional[torch.Tensor],
-    norm_k_weight: Optional[torch.Tensor],
-    cos_pairs: Optional[torch.Tensor],
-    sin_pairs: Optional[torch.Tensor],
-    heads: int,
-    norm: str,
-    rope: str,
-    hadamard: bool,
-    eps: float,
-    valid_kv_len: Optional[int],
-    profile: str,
-    rows: int,
-    in_features: int,
-    gemm: str,
-) -> torch.Tensor:
-    """The monokernel, then the packed MHA: [1, S_global, heads / world, 128] BF16.
-
-    ``norm``: "rms_across_heads", "rms_per_head" or "none"; ``rope``: "interleaved",
-    "rotate_half" or "none" (see AITER's PrepSpec). ``gemm``: "int8" takes INT8 activations
-    with their row scales and the INT8 weight with its column scales; "a6w6" takes the
-    activations as ``xfuser::mxfp6_quantize`` packs them and the weight packed in the A6W6
-    host's row order (``xFuserMXFP6Linear.weight_packed_host``, ``weight_scale_host``).
-    """
+def _attention_inputs(
+    x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_weight, cos_pairs, sin_pairs, heads, norm,
+    rope, hadamard, eps, valid_kv_len, profile, rows, in_features, gemm,
+):
+    """The monokernel launch and the packed MHA's views of what it sent: (query, key, value, scales, world)."""
     from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import PrepSpec
 
     from xfuser.core.attention.backends.aiter_mha_v4.attention_a2a import (
@@ -141,7 +124,7 @@ def monokernel_attention(
         trim_aiter_mha_v4_a2a_padding,
     )
     from xfuser.core.distributed import attention_a2a, get_ulysses_parallel_world_size
-    from xfuser.core.distributed.attention_a2a import get_fused_a2a_codecs, launch_attention_a2a_packed
+    from xfuser.core.distributed.attention_a2a import get_fused_a2a_codecs
 
     world = get_ulysses_parallel_world_size()
     codecs = get_fused_a2a_codecs()
@@ -170,6 +153,63 @@ def monokernel_attention(
         valid_kv_len=direct,
     )
     key, value, scales = trim_aiter_mha_v4_a2a_padding(key, value, scales, valid_kv_len, codecs, profile)
+    return query, key, value, scales, world
+
+
+@torch.library.custom_op("xfuser::monokernel_attention", mutates_args=(), tags=_HOST_STATE)
+def monokernel_attention(
+    x_quantized: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    norm_q_weight: Optional[torch.Tensor],
+    norm_k_weight: Optional[torch.Tensor],
+    cos_pairs: Optional[torch.Tensor],
+    sin_pairs: Optional[torch.Tensor],
+    heads: int,
+    norm: str,
+    rope: str,
+    hadamard: bool,
+    eps: float,
+    valid_kv_len: Optional[int],
+    profile: str,
+    rows: int,
+    in_features: int,
+    gemm: str,
+) -> torch.Tensor:
+    """The monokernel, then the packed MHA: [1, S_global, heads / world, 128] BF16 (with XDIT_SDMA_OUTPUT_A2A=2,
+    also the output all-to-all: [1, rows, heads, 128]).
+
+    ``norm``: "rms_across_heads", "rms_per_head" or "none"; ``rope``: "interleaved",
+    "rotate_half" or "none" (see AITER's PrepSpec). ``gemm``: "int8" takes INT8 activations
+    with their row scales and the INT8 weight with its column scales; "a6w6" takes the
+    activations as ``xfuser::mxfp6_quantize`` packs them and the weight packed in the A6W6
+    host's row order (``xFuserMXFP6Linear.weight_packed_host``, ``weight_scale_host``).
+    """
+    query, key, value, scales, world = _attention_inputs(
+        x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_weight, cos_pairs, sin_pairs, heads,
+        norm, rope, hadamard, eps, valid_kv_len, profile, rows, in_features, gemm,
+    )
+    from xfuser.core.distributed.attention_a2a import launch_attention_a2a_packed
+
+    if SDMA_OUTPUT_OVERLAP:
+        # Attention by head group, each group's output pushed to its owners on the SDMA engines while the next group
+        # attends; returns the output all-to-all's result.
+        from yunchang.globals import PROCESS_GROUP
+
+        from xfuser.core.distributed.sdma.output_a2a import attention_and_output_exchange
+
+        def attend(h0, h1):
+            q_scale, k_scale, v_scale = scales
+            return launch_attention_a2a_packed(
+                query[:, :, h0:h1], key[:, :, h0:h1], value[:, :, h0:h1], q_scale, k_scale, v_scale, profile,
+                HEAD_DIM**-0.5,
+            ).contiguous()
+
+        return attention_and_output_exchange(
+            attend, heads // world, rows, HEAD_DIM, SDMA_OUTPUT_GROUPS, PROCESS_GROUP.ULYSSES_PG
+        )
     return launch_attention_a2a_packed(query, key, value, *scales, profile, HEAD_DIM**-0.5).contiguous()
 
 
@@ -179,4 +219,63 @@ def _(x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_we
     from xfuser.core.distributed import get_ulysses_parallel_world_size
 
     world = get_ulysses_parallel_world_size()
+    if SDMA_OUTPUT_OVERLAP:
+        return x_quantized.new_empty((1, rows, heads, HEAD_DIM), dtype=torch.bfloat16)
     return x_quantized.new_empty((1, world * rows, heads // world, HEAD_DIM), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("xfuser::monokernel_attention_projected", mutates_args=(), tags=_HOST_STATE)
+def monokernel_attention_projected(
+    x_quantized: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    norm_q_weight: Optional[torch.Tensor],
+    norm_k_weight: Optional[torch.Tensor],
+    cos_pairs: Optional[torch.Tensor],
+    sin_pairs: Optional[torch.Tensor],
+    heads: int,
+    norm: str,
+    rope: str,
+    hadamard: bool,
+    eps: float,
+    valid_kv_len: Optional[int],
+    profile: str,
+    rows: int,
+    in_features: int,
+    gemm: str,
+    out_weight: torch.Tensor,
+    out_weight_scale: torch.Tensor,
+    out_bias: torch.Tensor,
+) -> torch.Tensor:
+    """XDIT_POST_ATTN_MONO=1: ``monokernel_attention``, then the post-attention monokernel: the output exchange and
+    the output projection (``xFuserMXFP6Linear.weight_packed_host``, ``weight_scale_host``, its bias):
+    [1, rows, out_features] BF16."""
+    from yunchang.globals import PROCESS_GROUP
+
+    from xfuser.core.distributed.attention_a2a import launch_attention_a2a_packed
+    from xfuser.core.distributed.sdma.post_attn import post_attention
+
+    query, key, value, scales, world = _attention_inputs(
+        x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_weight, cos_pairs, sin_pairs, heads,
+        norm, rope, hadamard, eps, valid_kv_len, profile, rows, in_features, gemm,
+    )
+
+    def attend(h0, h1):
+        q_scale, k_scale, v_scale = scales
+        return launch_attention_a2a_packed(
+            query[:, :, h0:h1], key[:, :, h0:h1], value[:, :, h0:h1], q_scale, k_scale, v_scale, profile,
+            HEAD_DIM**-0.5,
+        ).contiguous()
+
+    return post_attention(
+        attend, rows, heads // world, out_weight, out_weight_scale, out_bias, PROCESS_GROUP.ULYSSES_PG
+    )
+
+
+@monokernel_attention_projected.register_fake
+def _(x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_weight, cos_pairs, sin_pairs, heads,
+      norm, rope, hadamard, eps, valid_kv_len, profile, rows, in_features, gemm, out_weight, out_weight_scale,
+      out_bias):
+    return x_quantized.new_empty((1, rows, out_bias.numel()), dtype=torch.bfloat16)
