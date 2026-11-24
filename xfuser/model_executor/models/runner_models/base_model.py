@@ -1021,9 +1021,9 @@ class xFuserModel(abc.ABC):
 
         XDIT_CROSS_KV_CACHE=1 also compiles per block: the cross-attention K/V cache keys on text states the
         transformer's own (eager) forward keeps per prompt."""
-        from xfuser.model_executor.layers.cross_kv_cache import CROSS_KV_CACHE
+        from xfuser.model_executor.layers.cross_kv_cache import ACTIVE
 
-        return CROSS_KV_CACHE or os.environ.get("XDIT_BLOCKWISE_COMPILE", "0") == "1"
+        return ACTIVE or os.environ.get("XDIT_BLOCKWISE_COMPILE", "0") == "1"
 
     def _mark_cudagraph_steps(self, component: torch.nn.Module) -> None:
         """Tell CUDA Graphs where one inference step ends, so the next may reuse its buffers.

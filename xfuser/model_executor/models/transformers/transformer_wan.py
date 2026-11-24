@@ -251,10 +251,10 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             attn,
             encoder_hidden_states,
         )
-        from xfuser.model_executor.layers.cross_kv_cache import CROSS_KV_CACHE, _MODULES
+        from xfuser.model_executor.layers.cross_kv_cache import ACTIVE as CROSS_KV_STORE, _MODULES
 
         if (
-            CROSS_KV_CACHE
+            CROSS_KV_STORE
             and self.is_cross_attention
             and encoder_hidden_states is not None
             and rotary_emb is None
@@ -796,7 +796,7 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
         from xfuser.model_executor.layers import cross_kv_cache
         from xfuser.model_executor.layers.fused_norms import FUSED_NORMS
 
-        if cross_kv_cache.CROSS_KV_CACHE:
+        if cross_kv_cache.ACTIVE:
             for block in self.blocks:
                 cross_kv_cache.register(block.attn2)
 
@@ -907,6 +907,9 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
         if cross_kv_cache.CROSS_KV_CACHE and not torch.compiler.is_compiling():
             # One text-state tensor per prompt for the generation: its address keys the K/V cache.
             encoder_hidden_states = cross_kv_cache.text_states(raw_encoder_hidden_states, encoder_hidden_states, self)
+        if cross_kv_cache.BATCHED_TEXT_KV and not torch.compiler.is_compiling():
+            # Every block's text K/V in one GEMM; the blocks' cross-attention reads them from the store.
+            cross_kv_cache.precompute_batched(self.blocks, encoder_hidden_states)
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, inner_dim
             timestep_proj = timestep_proj.unflatten(2, (6, -1))
