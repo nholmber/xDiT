@@ -55,7 +55,9 @@ def precompute_batched(blocks, encoder_hidden_states):
     attns = [b.attn2 for b in blocks]
     ptr, shape = encoder_hidden_states.data_ptr(), tuple(encoder_hidden_states.shape)
     keys = [(id(a), ptr, shape) for a in attns]
-    if all(k in _KV for k in keys):
+    # Only the cache keeps text states alive for the generation, so only there does an address name one text: without
+    # it, the next forward's (other CFG branch's) text states can reuse this address, so always recompute.
+    if CROSS_KV_CACHE and all(k in _KV for k in keys):
         return
     try:
         weights = [w for a in attns for w in _kv_weights(a)]
