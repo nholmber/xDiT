@@ -53,6 +53,28 @@ def _(
     )
 
 
+@torch.library.custom_op("xfuser::mxfp6_gemm_prequantized", mutates_args=())
+def _mxfp6_gemm_prequantized(
+    activation_packed: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    rows: int,
+    out_features: int,
+    in_features: int,
+) -> torch.Tensor:
+    """The A6W6 GEMM on activations already packed as ``quant_mxfp6_gemm`` packs them."""
+    return gemm_a6w6(
+        activation_packed, weight_packed, activation_scale, weight_scale, rows, out_features, in_features,
+        dtype=torch.bfloat16,
+    )
+
+
+@_mxfp6_gemm_prequantized.register_fake
+def _(activation_packed, activation_scale, weight_packed, weight_scale, rows, out_features, in_features):
+    return activation_packed.new_empty((rows, out_features), dtype=torch.bfloat16)
+
+
 @torch.library.custom_op("xfuser::mxfp6_quantize", mutates_args=())
 def mxfp6_quantize(input_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The activations as the A6W6 GEMMs take them: packed codes and E8M0 scales."""
@@ -297,7 +319,20 @@ class xFuserMXFP6Linear(nn.Module):
             error_msgs,
         )
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(self, input: torch.Tensor, quantized=None) -> torch.Tensor:
+        """``quantized``: ``(packed, scale)`` of ``input`` as ``quant_mxfp6_gemm`` packs it
+        (``input`` then only gives the shape)."""
+        if quantized is not None:
+            if not hasattr(self, "weight_packed"):
+                self._quantize_weights()
+            rows = input.numel() // self.in_features
+            output = torch.ops.xfuser.mxfp6_gemm_prequantized(
+                quantized[0], quantized[1], self.weight_packed, self.weight_scale, rows, self.out_features,
+                self.in_features,
+            )
+            if self.bias is not None:
+                output = output + self.bias
+            return output.reshape(*input.shape[:-1], self.out_features)
         if input.shape[-1] != self.in_features:
             raise ValueError(
                 f"MXFP6 input has {input.shape[-1]} features, "
