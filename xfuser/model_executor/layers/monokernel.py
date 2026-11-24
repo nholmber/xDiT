@@ -248,10 +248,12 @@ def monokernel_attention_projected(
     out_weight: torch.Tensor,
     out_weight_scale: torch.Tensor,
     out_bias: torch.Tensor,
+    out_residual: Optional[torch.Tensor] = None,
+    out_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """XDIT_POST_ATTN_MONO=1: ``monokernel_attention``, then the post-attention monokernel: the output exchange and
     the output projection (``xFuserMXFP6Linear.weight_packed_host``, ``weight_scale_host``, its bias):
-    [1, rows, out_features] BF16."""
+    [1, rows, out_features] BF16; with ``out_residual`` and ``out_gate``, ``bf16(out_residual + out_gate * out)``."""
     from yunchang.globals import PROCESS_GROUP
 
     from xfuser.core.distributed.attention_a2a import launch_attention_a2a_packed
@@ -270,12 +272,13 @@ def monokernel_attention_projected(
         ).contiguous()
 
     return post_attention(
-        attend, rows, heads // world, out_weight, out_weight_scale, out_bias, PROCESS_GROUP.ULYSSES_PG
+        attend, rows, heads // world, out_weight, out_weight_scale, out_bias, PROCESS_GROUP.ULYSSES_PG,
+        out_residual, out_gate,
     )
 
 
 @monokernel_attention_projected.register_fake
 def _(x_quantized, x_scale, weight, weight_scale, bias, norm_q_weight, norm_k_weight, cos_pairs, sin_pairs, heads,
       norm, rope, hadamard, eps, valid_kv_len, profile, rows, in_features, gemm, out_weight, out_weight_scale,
-      out_bias):
+      out_bias, out_residual=None, out_gate=None):
     return x_quantized.new_empty((1, rows, out_bias.numel()), dtype=torch.bfloat16)
