@@ -91,12 +91,12 @@ def _ffn(a, a_scale, m, k, w_up, s_up, b_up, w_down, s_down, b_down, residual=No
         )
     else:
         # out = bf16(residual + gate * bf16(FFN)): the block's gated residual in the epilogue.
-        cols = torch.cat([_columns(b_down), gate.float().reshape(-1)])
         residual = residual.contiguous()
+        gate = gate.float().reshape(-1).contiguous()
         _run_compiled(
             _kernel(hidden, residual_gate=True),
-            h.view(-1), w_down.view(-1), out.view(-1), h_scale.view(-1), s_down.view(-1), cols,
-            dummy, dummy, dummy, residual.data_ptr(), m, n, stream,
+            h.view(-1), w_down.view(-1), out.view(-1), h_scale.view(-1), s_down.view(-1), _columns(b_down),
+            dummy, dummy, dummy, residual.data_ptr(), gate.data_ptr(), m, n, stream,
         )
     return out
 
@@ -193,11 +193,14 @@ def a6w6_host_linear(
         )
     else:
         residual = residual.reshape(rows, n).contiguous()
-        g = torch.ones_like(bias, dtype=torch.float32) if gate is None else gate.float().reshape(-1)
+        if gate is None:  # a plain residual: the unit-gate epilogue, no gate vector
+            kernel, gate_ptr = _kernel(k, residual_gate=True, gate_ones=True), 0
+        else:
+            gate = gate.float().reshape(-1).contiguous()
+            kernel, gate_ptr = _kernel(k, residual_gate=True), gate.data_ptr()
         _run_compiled(
-            _kernel(k, residual_gate=True), a.view(-1), weight.view(-1), out.view(-1), a_scale.view(-1),
-            weight_scale.view(-1), torch.cat([_columns(bias), g]), dummy, dummy, dummy, residual.data_ptr(), rows, n,
-            stream,
+            kernel, a.view(-1), weight.view(-1), out.view(-1), a_scale.view(-1), weight_scale.view(-1),
+            _columns(bias), dummy, dummy, dummy, residual.data_ptr(), gate_ptr, rows, n, stream,
         )
     return out
 

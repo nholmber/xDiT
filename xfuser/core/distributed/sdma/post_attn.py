@@ -124,8 +124,8 @@ class _PostAttn:
         if gated:
             # out = bf16(residual + gate * bf16(projection)): the block's gated residual.
             residual = residual.reshape(rows, self.n).contiguous()
-            columns = torch.cat([columns, gate.float().reshape(-1)])
-            extra = (residual.data_ptr(),)
+            gate = gate.float().reshape(-1).contiguous()
+            extra = (residual.data_ptr(), gate.data_ptr())
         _run_compiled(
             self.kernels[gated],
             self.a.local,
