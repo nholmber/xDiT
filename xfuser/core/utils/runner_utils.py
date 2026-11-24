@@ -600,7 +600,14 @@ def _post_attn_projection(full_name: str) -> bool:
 
     from xfuser.model_executor.layers.monokernel import MONOKERNEL
 
-    return MONOKERNEL and os.environ.get("XDIT_POST_ATTN_MONO", "0") == "1" and full_name.endswith("attn1.to_out.0")
+    if not MONOKERNEL:
+        return False
+    if os.environ.get("XDIT_POST_ATTN_MONO", "0") == "1" and full_name.endswith("attn1.to_out.0"):
+        return True
+    # XDIT_FUSED_NORMS: the cross-attention projections run on the host GEMM (bias, residual in the epilogue).
+    return os.environ.get("XDIT_FUSED_NORMS", "0") == "1" and (
+        full_name.endswith("attn2.to_q") or full_name.endswith("attn2.to_out.0")
+    )
 
 
 def quantize_linear_layers_to_fp6(
