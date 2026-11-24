@@ -620,6 +620,7 @@ def quantize_linear_layers_to_fp6(
     also packed for its A6W6 host.
     """
 
+    from xfuser.model_executor.layers.fused_ffn import is_fused_ffn_layer
     from xfuser.model_executor.layers.monokernel import MONOKERNEL
     from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
 
@@ -640,7 +641,8 @@ def quantize_linear_layers_to_fp6(
                 device="meta",
                 dtype=weight.dtype,
                 host_layout=(MONOKERNEL and name == "to_qkv" and module.out_features % 384 == 0)
-                or _post_attn_projection(full_name),
+                or _post_attn_projection(full_name)
+                or is_fused_ffn_layer(full_name),
             )
             fp6_layer.train(module.training)
             fp6_layer.load_and_quantize_weights(weight, bias, device=device)
