@@ -6,6 +6,7 @@ sink is folded in afterwards, as MagiAttention's correct_attn_out_lse_with_sink 
     out <- out * sigmoid(lse - lse_sink),   lse <- logaddexp(lse, lse_sink)
 Inference only: there is no backward.
 """
+import os
 from typing import Optional
 
 import torch
@@ -27,7 +28,18 @@ def correct_out_lse_with_sink(out: torch.Tensor, lse: torch.Tensor, sink: Option
     return out, torch.logaddexp(lse, lse_sink[:, None])
 
 
+_DEBUG_SHAPES = os.environ.get("MAGI2_DEBUG_ATTN", "0") == "1"
+_debug_seen = set()
+
+
 def _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal):
+    if _DEBUG_SHAPES:
+        key = (tuple(q.shape), tuple(cu_seqlens_q.tolist()), tuple(cu_seqlens_k.tolist()))
+        if key not in _debug_seen:
+            _debug_seen.add(key)
+            print(f"[magi2 attn] q {tuple(q.shape)} k {tuple(k.shape)} cu_q {key[1]} cu_k {key[2]}", flush=True)
+    if _BACKEND == "v4" and not causal:
+        return _varlen_v4(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
     return _aiter().flash_attn_varlen_func(
         q,
         k,
@@ -40,6 +52,87 @@ def _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sof
         causal=bool(causal),
         return_lse=True,
     )
+
+
+_BACKEND = os.environ.get("MAGI2_ATTN_BACKEND", "v4").lower()  # v3: AITER v3 varlen
+_V4_MIN_SEGMENT = 1024  # shorter segments (CP padding tails) go to v3 rather than pad a v4 batch row
+
+
+_FORMAT = os.environ.get("MAGI2_ATTN_FORMAT", "BF16").upper()
+
+
+def _attn_format():
+    """None for BF16 (batched with per-batch key lengths); else (qk, v, scale-mode kwargs) for mha_v4."""
+    if _FORMAT == "BF16":
+        return None
+    from aiter.ops.mha_v4 import AttentionFormat as F
+    from aiter.ops.mha_v4 import AttentionScaleMode as M
+    from aiter.ops.mha_v4 import native_fp8_format
+
+    fp8 = native_fp8_format()
+    recipes = {
+        "BF16FP8": (F.BF16, fp8, {}),
+        "I8FP8": (F.INT8, fp8, {}),
+        "MXFP8": (fp8, fp8, dict(q_scale_mode=M.E8M0_PER_1X32, k_scale_mode=M.E8M0_PER_1X32,
+                                 v_scale_mode=M.F32_PER_TENSOR)),
+        "MXFP6": (F.MXFP6, fp8, {}),
+        "F8F6": (fp8, F.MXFP6, {}),
+        "F6F6": (F.MXFP6, F.MXFP6, {}),
+    }
+    if _FORMAT not in recipes:
+        raise ValueError(f"MAGI2_ATTN_FORMAT={_FORMAT}: one of BF16, {', '.join(recipes)}")
+    return recipes[_FORMAT]
+
+
+def _varlen_v4(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale):
+    """Varlen attention with AITER MHA v4: long segments batched as [B, S_max, H, D] with per-batch
+    key lengths (BF16 Q/K carry them), short ones through v3. Returns packed out [T, H, D], lse [H, T]."""
+    from aiter.ops.mha_v4 import AttentionFormat, mha_v4
+
+    assert torch.equal(cu_seqlens_q, cu_seqlens_k), "MAGI-2 self-attention has q and k segments alike"
+    bounds = cu_seqlens_q.tolist()
+    lens = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
+    T, H, D = q.shape
+    out = torch.empty_like(q)
+    lse = torch.empty(H, T, device=q.device, dtype=torch.float32)
+    long = [i for i, n in enumerate(lens) if n >= _V4_MIN_SEGMENT]
+    short = [i for i, n in enumerate(lens) if 0 < n < _V4_MIN_SEGMENT]
+    fmt = _attn_format()
+    if long and fmt is not None:
+        # Quantized Q/K carry no per-batch key lengths: one call per segment, each a contiguous slice.
+        qk, vf, modes = fmt
+        for i in long:
+            a, b = bounds[i], bounds[i + 1]
+            o, l = mha_v4(q[None, a:b], k[None, a:b], v[None, a:b], qk, qk, vf, softmax_scale=softmax_scale,
+                          return_lse=True, **modes)
+            out[a:b] = o[0]
+            lse[:, a:b] = l[0]
+        long = []
+    if long:
+        smax = max(lens[i] for i in long)
+        batch = len(long)
+
+        def pack(x):
+            buf = x.new_zeros(batch, smax, H, D)
+            for j, i in enumerate(long):
+                buf[j, : lens[i]] = x[bounds[i] : bounds[i + 1]]
+            return buf
+
+        seqlens = torch.tensor([lens[i] for i in long], device=q.device, dtype=torch.int32)
+        bf16 = AttentionFormat.BF16
+        o, l = mha_v4(pack(q), pack(k), pack(v), bf16, bf16, bf16, softmax_scale=softmax_scale,
+                      return_lse=True, seqlens_k=seqlens)
+        for j, i in enumerate(long):
+            out[bounds[i] : bounds[i + 1]] = o[j, : lens[i]]
+            lse[:, bounds[i] : bounds[i + 1]] = l[j, :, : lens[i]]
+    for i in short:
+        a, b = bounds[i], bounds[i + 1]
+        cu = torch.tensor([0, b - a], device=q.device, dtype=torch.int32)
+        o, l = _aiter().flash_attn_varlen_func(q[a:b], k[a:b], v[a:b], cu, cu, b - a, b - a,
+                                               softmax_scale=softmax_scale, return_lse=True)
+        out[a:b] = o
+        lse[:, a:b] = l
+    return out, lse
 
 
 class _FA3:

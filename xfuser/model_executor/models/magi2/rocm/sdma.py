@@ -1,0 +1,81 @@
+"""MAGI-2's two all-to-all round trips on xDiT's SDMA Ulysses exchange (xfuser/core/distributed/sdma).
+
+Both have the exchange's shape: send head block p of every token to rank p, compute on the whole
+sequence for those heads, send each rank its rows back.
+
+- Ulysses attention (MAGI2_SDMA_ULYSSES=1): Q/K/V [T_local, H, d] over the context-parallel group;
+  the computation is MAGI-2's varlen attention with sink tokens.
+- Expert-parallel MoE (MAGI2_SDMA_EP=1): the MoE input [S, H_moe, 256] over the expert-parallel
+  group; the computation is routing plus the multi-head MoE for this rank's heads. This is exactly
+  ep_dispatch / ep_undispatch: rank p's rows land at rows [p*S, (p+1)*S).
+
+MAGI2_SDMA_RCCL=1 runs the same exchanges with RCCL all-to-alls (same layouts) for A/B checks.
+The exchanges are round trips, so their buffers are reused safely across calls (see ulysses.py).
+"""
+import os
+from typing import Callable
+
+import torch
+import torch.distributed as dist
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "0") == "1"
+
+
+def ulysses_enabled() -> bool:
+    return _flag("MAGI2_SDMA_ULYSSES")
+
+
+def ep_enabled() -> bool:
+    return _flag("MAGI2_SDMA_EP")
+
+
+def _rccl() -> bool:
+    return _flag("MAGI2_SDMA_RCCL")
+
+
+def _head_groups(name: str) -> int:
+    return int(os.environ.get(name, "1"))
+
+
+def head_round_trip(
+    x: torch.Tensor,
+    compute: Callable[[torch.Tensor, int, int], torch.Tensor],
+    group: dist.ProcessGroup,
+    head_groups: int = 1,
+    extra: tuple = (),
+) -> torch.Tensor:
+    """[s, H, d] rows of this rank (and `extra` tensors alike) -> compute on [P*s, h, d] per head
+    group -> [s, H, d]. `compute(*tensors, head_offset, heads)` gets each tensor's head-group slice
+    of the whole sequence and returns its [P*s, h, d] output."""
+    from xfuser.core.distributed.sdma import ulysses
+
+    world = dist.get_world_size(group)
+    tensors = [t.unsqueeze(0).transpose(1, 2) for t in (x, *extra)]  # [1, H, s, d] views
+    sizes = ulysses.split_heads(x.shape[1] // world, head_groups)
+    state = {"g": 0}
+
+    def attend(*views):
+        gi = state["g"]
+        state["g"] += 1
+        offset = sum(sizes[:gi])
+        # The inboxes are bshd, [1, P*s, h, d]: the transpose back is contiguous.
+        rows = [v.transpose(1, 2)[0] for v in views]
+        return compute(*rows, offset, sizes[gi]).unsqueeze(0).transpose(1, 2)
+
+    out = ulysses.attention(tensors, attend, group, head_groups=head_groups, rccl=_rccl())
+    return out[0]
+
+
+def attention(q, k, v, group, attend_rows, head_groups=None):
+    """Ulysses attention: q/k/v [T_local, H, d] -> [T_local, H, d]. `attend_rows(q, k, v, offset, heads)`
+    attends over the whole sequence for heads [offset, offset+heads) of this rank's head block."""
+    hg = head_groups or _head_groups("MAGI2_SDMA_ULYSSES_HEAD_GROUPS")
+    return head_round_trip(q, attend_rows, group, hg, extra=(k, v))
+
+
+def moe(x_heads, group, compute_rows):
+    """Expert-parallel MoE round trip: x_heads [S, H_moe, d] -> [S, H_moe, d]. `compute_rows(x)` gets
+    this rank's heads for every rank's tokens, [P*S, H_moe/P, d], and returns the MoE output alike."""
+    return head_round_trip(x_heads, lambda x, offset, heads: compute_rows(x), group, 1)

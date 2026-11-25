@@ -39,6 +39,8 @@ from xfuser.model_executor.models.magi2.rocm.attention import (
 )
 from xfuser.model_executor.models.magi2.rocm.compile import magi_compile, magi_register_custom_op
 from xfuser.model_executor.models.magi2.rocm import moe as _rocm_moe
+from xfuser.model_executor.models.magi2.rocm import sdma as _rocm_sdma
+from xfuser.model_executor.models.magi2.rocm import mhc as _rocm_mhc
 from xfuser.model_executor.models.magi2.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
@@ -512,6 +514,7 @@ class MultiModalityRMSNorm(nn.Module):
         backend: Literal["torch", "triton"] = "triton",
     ):
         super().__init__()
+        backend = os.environ.get("MAGI2_RMSNORM_BACKEND", backend)
         if backend not in {"torch", "triton"}:
             raise ValueError(f"Unsupported RMSNorm backend: {backend}")
         self.dim = dim
@@ -2188,6 +2191,31 @@ def _flash_attn_with_sink_impl(
         attn_sinks = None
     attn_sinks = _attention_sinks_for_cp(attn_sinks)
 
+    if (
+        psm.get_world_size("cp") > 1
+        and _rocm_sdma.ulysses_enabled()
+        and cu_seqlens_q is not None
+        and len(set(cp_split_sizes)) == 1
+    ):
+        deterministic = os.environ.get("MAGI2_DETERMINISTIC", "0") == "1"
+
+        def attend_rows(qq, kk, vv, offset, heads):
+            return _fa3_varlen_func_with_sink_inference(
+                qq,
+                kk,
+                vv,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                softcap=attn_softcap,
+                sink=None if attn_sinks is None else attn_sinks[:, offset : offset + heads],
+                sink_layout="sh",
+                deterministic=deterministic,
+            )
+
+        return _rocm_sdma.attention(q, k, v, psm.get_parallel_group("cp"), attend_rows)
+
     if psm.get_world_size("cp") > 1:
         q, k, v = batch_scatter_head_gather_seqlen(
             [q, k, v], cp_split_sizes, psm.get_parallel_group("cp")
@@ -2630,6 +2658,14 @@ class CoreMultiHeadMoE(nn.Module):
                 [x_heads, self._ep_pad_zeros.expand(x_heads.shape[0], -1, -1)], dim=1
             )
 
+        if self.ep_size > 1 and _rocm_sdma.ep_enabled():
+            out = _rocm_sdma.moe(
+                x_heads.contiguous(), psm.get_parallel_group("ep"), self._compute_local_heads
+            )
+            if self.ep_pad_heads > 0:
+                out = out[:, : self.num_heads, :]
+            return out.reshape(-1, self.num_heads * self.d_head)
+
         if self.ep_size > 1:
             ep_group = psm.get_parallel_group("ep")
             if ep_group is None:
@@ -2654,6 +2690,15 @@ class CoreMultiHeadMoE(nn.Module):
             out = out[:, : self.num_heads, :]
 
         return out.reshape(-1, self.num_heads * self.d_head)
+
+    def _compute_local_heads(self, x_heads: torch.Tensor) -> torch.Tensor:
+        """Route and run this rank's heads for every rank's tokens: [P*S, H/P, d] -> same."""
+        if not self.has_real_moe_heads:
+            return torch.zeros_like(x_heads)
+        topk_probs, topk_indices = self._route(x_heads)
+        if _rocm_moe.backend() == "aiter":
+            return _rocm_moe.aiter_mh_moe(self, x_heads, topk_probs, topk_indices)
+        return self._flash_forward(x_heads, topk_probs, topk_indices)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe(x, self._moe_key)
@@ -3026,6 +3071,10 @@ class TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: torch.Tensor,
     ) -> torch.Tensor:
+        if _rocm_mhc.enabled():
+            return _rocm_mhc.layer_forward(
+                self, hidden_states, rope, varlen_handler, modality_dispatcher, cp_split_sizes
+            )
         n = self.config_mhc.num_stream
         s = hidden_states.reshape(hidden_states.shape[0], n, -1)
         assert s.is_contiguous()
