@@ -41,6 +41,8 @@ from xfuser.model_executor.models.magi2.rocm.compile import magi_compile, magi_r
 from xfuser.model_executor.models.magi2.rocm import moe as _rocm_moe
 from xfuser.model_executor.models.magi2.rocm import sdma as _rocm_sdma
 from xfuser.model_executor.models.magi2.rocm import mhc as _rocm_mhc
+from xfuser.model_executor.models.magi2.rocm import qk_rope as _rocm_qk
+from xfuser.model_executor.models.magi2.rocm import fp8_linear as _rocm_fp8
 from xfuser.model_executor.models.magi2.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
@@ -203,6 +205,9 @@ class GroupedLinearBase(nn.Module):
             if self.bias is not None
             else None
         )
+        if _rocm_fp8.enabled() and _rocm_fp8.eligible(weight):
+            splits = None if self.num_experts == 1 else _m_splits_from(cu_seqlens, m_splits)
+            return _rocm_fp8.linear(self, input, weight, bias, splits, None if self.num_experts == 1 else gather_ids)
         if self.num_experts == 1:
             return F.linear(input, weight[0], None if bias is None else bias[0])
         m_splits = _m_splits_from(cu_seqlens, m_splits)
@@ -2419,6 +2424,35 @@ class Attention(nn.Module):
         x = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher)
         g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
         qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
+        if _rocm_qk.enabled() and self.num_heads_q == self.num_heads_kv:
+            T = hidden_states.size(0)
+            sin_emb, cos_emb = rope.tensor_split(2, -1)
+            q, k, v = _rocm_qk.qk_norm_rope(
+                qkv,
+                modality_dispatcher.inv_permute_mapping,
+                modality_dispatcher.modality_mapping,
+                self.q_norm,
+                self.k_norm,
+                cos_emb,
+                sin_emb,
+                self.num_heads_q,
+                self.head_dim,
+            )
+            out = flash_attn_with_sink(
+                q.unsqueeze(0),
+                k.unsqueeze(0),
+                v.unsqueeze(0),
+                varlen_handler,
+                cp_split_sizes,
+                self.config.attn_softcap,
+                self.sinks,
+            )
+            out = _rocm_qk.gate_permute(
+                out.view(T, self.num_heads_q, self.head_dim),
+                g.view(T, self.num_heads_q),
+                modality_dispatcher.permute_mapping,
+            )
+            return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=1)
 
         q = q.view(hidden_states.size(0), self.num_heads_q, self.head_dim).clone()
@@ -2676,7 +2710,9 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
-            if _rocm_moe.backend() == "aiter":
+            if _rocm_moe.backend() == "flydsl":
+                out = _rocm_moe.flydsl_mh_moe(self, x_heads, topk_probs, topk_indices)
+            elif _rocm_moe.backend() == "aiter":
                 out = _rocm_moe.aiter_mh_moe(self, x_heads, topk_probs, topk_indices)
             else:
                 out = self._flash_forward(x_heads, topk_probs, topk_indices)
@@ -2696,6 +2732,8 @@ class CoreMultiHeadMoE(nn.Module):
         if not self.has_real_moe_heads:
             return torch.zeros_like(x_heads)
         topk_probs, topk_indices = self._route(x_heads)
+        if _rocm_moe.backend() == "flydsl":
+            return _rocm_moe.flydsl_mh_moe(self, x_heads, topk_probs, topk_indices)
         if _rocm_moe.backend() == "aiter":
             return _rocm_moe.aiter_mh_moe(self, x_heads, topk_probs, topk_indices)
         return self._flash_forward(x_heads, topk_probs, topk_indices)

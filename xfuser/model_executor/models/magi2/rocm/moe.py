@@ -35,6 +35,21 @@ def prepare(moe) -> None:
     torch.cuda.empty_cache()
 
 
+def flydsl_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+    """The fused one-stage FlyDSL kernel (rocm/flydsl_mhmoe.py) on the same weight layout."""
+    from .flydsl_mhmoe import fused_mhmoe
+
+    prepare(moe)
+    S, H, D = x_heads.shape
+    K = topk_indices.shape[-1]
+    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
+    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
+    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    out = fused_mhmoe(x_heads.reshape(S * H, D).contiguous(), moe._aiter_w1, moe._aiter_w2, topk_w, topk_ids,
+                      swiglu_limit=SWIGLU_LIMIT, BM=64, TILE_I=128, sub=2)
+    return out.view(S, H, D)
+
+
 def aiter_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
     """x_heads [S, H, D]; topk_probs / topk_indices [H, S, K] (per-head expert ids). Returns [S, H, D]."""
     from aiter import ActivationType, QuantType

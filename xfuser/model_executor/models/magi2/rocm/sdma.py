@@ -45,6 +45,7 @@ def head_round_trip(
     group: dist.ProcessGroup,
     head_groups: int = 1,
     extra: tuple = (),
+    concurrent: bool = False,
 ) -> torch.Tensor:
     """[s, H, d] rows of this rank (and `extra` tensors alike) -> compute on [P*s, h, d] per head
     group -> [s, H, d]. `compute(*tensors, head_offset, heads)` gets each tensor's head-group slice
@@ -64,7 +65,7 @@ def head_round_trip(
         rows = [v.transpose(1, 2)[0] for v in views]
         return compute(*rows, offset, sizes[gi]).unsqueeze(0).transpose(1, 2)
 
-    out = ulysses.attention(tensors, attend, group, head_groups=head_groups, rccl=_rccl())
+    out = ulysses.attention(tensors, attend, group, head_groups=head_groups, concurrent=concurrent, rccl=_rccl())
     return out[0]
 
 
@@ -72,7 +73,7 @@ def attention(q, k, v, group, attend_rows, head_groups=None):
     """Ulysses attention: q/k/v [T_local, H, d] -> [T_local, H, d]. `attend_rows(q, k, v, offset, heads)`
     attends over the whole sequence for heads [offset, offset+heads) of this rank's head block."""
     hg = head_groups or _head_groups("MAGI2_SDMA_ULYSSES_HEAD_GROUPS")
-    return head_round_trip(q, attend_rows, group, hg, extra=(k, v))
+    return head_round_trip(q, attend_rows, group, hg, extra=(k, v), concurrent=_flag("MAGI2_SDMA_ULYSSES_CONCURRENT"))
 
 
 def overlap_enabled() -> bool:
