@@ -145,11 +145,55 @@ class xFuserMagi2PreviewModel(xFuserModel):
         self._magi2_cfg = cfg
         return _Magi2Pipe(Magi2Pipeline(cfg))
 
+    def _install_phase_timers(self, engine) -> None:
+        """MAGI2_TIMING=1: time the engine's phases (synchronized) and print them per run."""
+        import time
+
+        self._phase_times = {}
+
+        def wrap(obj, name):
+            fn = getattr(obj, name)
+
+            def timed(*args, **kwargs):
+                torch.cuda.synchronize()
+                t = time.perf_counter()
+                out = fn(*args, **kwargs)
+                torch.cuda.synchronize()
+                self._phase_times[name] = self._phase_times.get(name, 0.0) + time.perf_counter() - t
+                return out
+
+            setattr(obj, name, timed)
+
+        for name in ("get_text_embedding", "_encode_images", "decode_video", "decode_audio", "post_process"):
+            wrap(engine, name)
+        wrap(engine.sampler, "sample")
+
+    def _enable_parallel_vae(self) -> None:
+        """Decode the turbo VAE's windows on every context-parallel rank (it is loaded on the first only)."""
+        from xfuser.model_executor.models.magi2.infra.distributed import psm
+        from xfuser.model_executor.models.magi2.model.turbo_vaed import get_turbo_vaed
+        from xfuser.model_executor.models.magi2.rocm import vae as rocm_vae
+
+        engine = self.pipe.engine
+        cfg = self._magi2_cfg.evaluation_config
+        if not cfg.use_turbo_vae:
+            log("MAGI2_PARALLEL_VAE needs the turbo VAE (use_turbo_vae); decoding on one rank")
+            return
+        if not hasattr(engine, "turbo_vae"):
+            engine.turbo_vae = get_turbo_vaed(cfg.student_config, cfg.student_ckpt, engine.device, weight_dtype=engine.dtype)
+        group = psm.get_parallel_group("cp")
+        engine.decode_video = lambda latent: rocm_vae.decode_video(engine, latent, group)
+        log(f"MAGI-2: turbo VAE decode over {dist.get_world_size(group)} ranks")
+
     def _get_runtime_state_pipeline(self):
         return None  # not a diffusers pipeline; xDiT keeps an external runtime state
 
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
         from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
+        from xfuser.model_executor.models.magi2.rocm import vae as rocm_vae
+
+        if rocm_vae.enabled():
+            self._enable_parallel_vae()
 
         if rocm_moe.backend() == "aiter":
             from xfuser.model_executor.models.magi2.model.magi2_preview import CoreMultiHeadMoE
@@ -194,6 +238,10 @@ class xFuserMagi2PreviewModel(xFuserModel):
         torch.cuda.manual_seed_all(seed)
 
         engine = self.pipe.engine
+        if os.environ.get("MAGI2_TIMING", "0") == "1":
+            if not hasattr(self, "_phase_times"):
+                self._install_phase_timers(engine)
+            self._phase_times.clear()
         video_np, audio_np = engine.evaluate(
             prompt=prompt,
             image=image,
@@ -202,6 +250,9 @@ class xFuserMagi2PreviewModel(xFuserModel):
             preview_height=input_args["height"],
             br_num_inference_steps=input_args["num_inference_steps"],
         )
+        if os.environ.get("MAGI2_TIMING", "0") == "1":
+            times = " ".join(f"{k}={v:.2f}s" for k, v in self._phase_times.items())
+            print(f"[magi2 timing] rank {dist.get_rank()}: {times}", flush=True)
         self._audio = (audio_np, engine.audio_vae.sample_rate) if audio_np is not None else None
         self._video_fps = float(self._magi2_cfg.evaluation_config.fps)
         if video_np is None:  # only the first context-parallel rank decodes

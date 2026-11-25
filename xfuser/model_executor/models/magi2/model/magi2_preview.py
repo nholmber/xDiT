@@ -2850,6 +2850,22 @@ class MultiHeadMoELayer(nn.Module):
             hidden_states, modality_dispatcher=modality_dispatcher
         )
         moe_input = self.split_linear(norm_output)
+        moe = self.moe_mlp
+        if moe.ep_size > 1 and _rocm_sdma.ep_enabled() and _rocm_sdma.overlap_enabled():
+            # Dispatch on the SDMA engines while the shared experts compute.
+            x_heads = moe_input.view(-1, moe.num_heads, moe.d_head)
+            if moe.ep_pad_heads > 0:
+                x_heads = torch.cat(
+                    [x_heads, moe._ep_pad_zeros.expand(x_heads.shape[0], -1, -1)], dim=1
+                )
+            group = psm.get_parallel_group("ep")
+            _rocm_sdma.moe_send(x_heads.contiguous(), group)
+            shared = self._shared_expert_forward(norm_output, modality_dispatcher)
+            out = _rocm_sdma.moe_finish(group, moe._compute_local_heads)
+            if moe.ep_pad_heads > 0:
+                out = out[:, : moe.num_heads, :]
+            moe_out = self.merge_linear(out.reshape(-1, moe.num_heads * moe.d_head))
+            return moe_out + shared
         moe_out = self.moe_mlp(moe_input)
         moe_out = self.merge_linear(moe_out)
         return moe_out + self._shared_expert_forward(norm_output, modality_dispatcher)

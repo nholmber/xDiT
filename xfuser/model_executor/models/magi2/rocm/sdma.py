@@ -75,6 +75,32 @@ def attention(q, k, v, group, attend_rows, head_groups=None):
     return head_round_trip(q, attend_rows, group, hg, extra=(k, v))
 
 
+def overlap_enabled() -> bool:
+    return _flag("MAGI2_SDMA_EP_OVERLAP")
+
+
+def moe_send(x_heads: torch.Tensor, group: dist.ProcessGroup):
+    """Start the expert-parallel dispatch of x_heads [S, H_moe, d]: the copies run on the SDMA
+    engines while the stream goes on (e.g. with the shared experts). Returns a handle for
+    `moe_finish`, which must follow on the same stream before another exchange on `group`."""
+    from xfuser.core.distributed.sdma import ulysses
+
+    world = dist.get_world_size(group)
+    x = x_heads.unsqueeze(0).transpose(1, 2)  # [1, H, S, d]
+    ex = ulysses.Exchange.make(world, 1, x.shape[3], x.dtype, [x.shape[2]], [x.shape[1] // world], [(0, 0)], 1)
+    ulysses.begin(group, ex, _rccl())
+    ulysses.send(group, 0, ulysses.pack_group([ulysses.pieces_from_heads(x, world, 0, ex.sizes[0][0])]))
+    return group
+
+
+def moe_finish(group: dist.ProcessGroup, compute_rows) -> torch.Tensor:
+    """Wait for the dispatch, run `compute_rows` on [P*S, H_moe/P, d] and return [S, H_moe, d]."""
+    from xfuser.core.distributed.sdma import ulysses
+
+    out = ulysses.finish(group, lambda v: compute_rows(v.transpose(1, 2)[0]).unsqueeze(0).transpose(1, 2))
+    return out[0]
+
+
 def moe(x_heads, group, compute_rows):
     """Expert-parallel MoE round trip: x_heads [S, H_moe, d] -> [S, H_moe, d]. `compute_rows(x)` gets
     this rank's heads for every rank's tokens, [P*S, H_moe/P, d], and returns the MoE output alike."""

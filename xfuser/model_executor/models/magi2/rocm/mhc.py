@@ -59,6 +59,12 @@ def pre(layer, s: torch.Tensor, group_sizes, which: str):
 
     fns, scale, base, eps = _params(layer, which)
     T, n, C = s.shape
+    if len(fns) == 1:  # layers without modality-specific weights: one shared norm weight
+        p, c, x = mhc_pre_dsv4(
+            s, fns[0], scale, base, rms_eps=eps, hc_pre_eps=0.0, hc_sinkhorn_eps=1e-12,
+            hc_post_mult_value=2.0, sinkhorn_repeat=20,
+        )
+        return p.view(T, n, 1), c, x
     post = torch.empty(T, n, 1, device=s.device, dtype=torch.float32)
     comb = torch.empty(T, n, n, device=s.device, dtype=torch.float32)
     x_in = torch.empty(T, C, device=s.device, dtype=s.dtype)
@@ -93,6 +99,8 @@ def post(layer_output: torch.Tensor, s: torch.Tensor, post_mix: torch.Tensor, co
 
 def layer_forward(layer, hidden_states, rope, varlen_handler, modality_dispatcher, cp_split_sizes):
     """TransformerLayer.forward with the mHC on AITER."""
+    if os.environ.get("MAGI2_MHC_CHECK", "0") == "1":
+        check_layer(layer, hidden_states, modality_dispatcher)
     n = N_STREAM
     T = hidden_states.shape[0]
     s = hidden_states.reshape(T, n, -1)
@@ -104,3 +112,39 @@ def layer_forward(layer, hidden_states, rope, varlen_handler, modality_dispatche
     mlp_out = layer.mlp(mlp_in, modality_dispatcher)
     s = post(mlp_out, s, post_m, comb_m)
     return s.reshape(T, -1)
+
+
+_checked = set()
+
+
+def check_layer(layer, hidden_states, modality_dispatcher):
+    """MAGI2_MHC_CHECK=1: compare the AITER mHC with MAGI's on this layer's real input, once per layer."""
+    import torch.distributed as dist
+
+    if id(layer) in _checked:
+        return
+    _checked.add(id(layer))
+    n = N_STREAM
+    T = hidden_states.shape[0]
+    s = hidden_states.reshape(T, n, -1)
+    h_post_, h_res_, x_ref = layer._forward_mhc_pre_attn(s, modality_dispatcher)
+    p, c, x_new = pre(layer, s, modality_dispatcher.group_size_cpu, "attn")
+    h_post, h_res = layer.mhc_handler.compute_hpost_and_hres(
+        abh_post=(layer.mhc_alpha_post_attn, layer.mhc_bias_post_attn, h_post_),
+        abh_res=(layer.mhc_alpha_res_attn, layer.mhc_bias_res_attn, h_res_),
+        out_dtype=torch.float32,
+    )
+    fake_out = torch.randn(T, s.shape[-1], device=s.device, dtype=s.dtype)
+    s_ref = layer.mhc_handler.apply_hpost_and_hres(res=s, out=fake_out, h_post=h_post.to(s.dtype), h_res=h_res.to(s.dtype))
+    s_new = post(fake_out, s, p, c)
+
+    def rel(a, b):
+        return ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30)).item()
+
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        print(
+            f"[mhc check] layer {getattr(layer, '_magi2_index', '?')} T {T} groups {modality_dispatcher.group_size_cpu} "
+            f"|s| {s.float().abs().max().item():.3g} x_in rel {rel(x_new, x_ref):.2e} post rel {rel(p.squeeze(-1), h_post):.2e} "
+            f"res rel {rel(c.transpose(1, 2), h_res):.2e} stream rel {rel(s_new, s_ref):.2e}",
+            flush=True,
+        )
