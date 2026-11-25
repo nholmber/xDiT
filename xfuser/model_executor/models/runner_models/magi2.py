@@ -99,7 +99,12 @@ class xFuserMagi2PreviewModel(xFuserModel):
         if cp != world:
             raise ValueError(f"MAGI-2 runs Ulysses over every rank: --ulysses_degree must be {world}, got {cp}")
         cfg.engine_config.cp_size = cp
-        cfg.engine_config.ep_size = world
+        # The reference runs EP over every rank, which pads MAGI-2's 12 MoE heads to 16 on 8 ranks:
+        # two ranks hold only padding. MAGI2_EP_SIZE=4 gives two replicas of 3 real heads per rank.
+        ep = int(os.environ.get("MAGI2_EP_SIZE", world))
+        if ep < 1 or world % ep:
+            raise ValueError(f"MAGI2_EP_SIZE={ep} must divide the world size {world}")
+        cfg.engine_config.ep_size = ep
         cfg.engine_config.seed = self.config.seed if getattr(self.config, "seed", None) is not None else 42
         return cfg
 
@@ -144,7 +149,15 @@ class xFuserMagi2PreviewModel(xFuserModel):
         return None  # not a diffusers pipeline; xDiT keeps an external runtime state
 
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
-        pass
+        from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
+
+        if rocm_moe.backend() == "aiter":
+            from xfuser.model_executor.models.magi2.model.magi2_preview import CoreMultiHeadMoE
+
+            # Convert the expert weights to AITER's layout now rather than inside the first step.
+            for module in self.pipe.model.modules():
+                if isinstance(module, CoreMultiHeadMoE) and module.has_real_moe_heads:
+                    rocm_moe.prepare(module)
 
     def _set_eval_mode(self) -> None:
         self.pipe.model.eval()

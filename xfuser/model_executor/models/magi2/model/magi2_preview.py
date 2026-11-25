@@ -38,6 +38,7 @@ from xfuser.model_executor.models.magi2.rocm.attention import (
     fa3_varlen_func_with_sink,
 )
 from xfuser.model_executor.models.magi2.rocm.compile import magi_compile, magi_register_custom_op
+from xfuser.model_executor.models.magi2.rocm import moe as _rocm_moe
 from xfuser.model_executor.models.magi2.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
@@ -2639,7 +2640,10 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
-            out = self._flash_forward(x_heads, topk_probs, topk_indices)
+            if _rocm_moe.backend() == "aiter":
+                out = _rocm_moe.aiter_mh_moe(self, x_heads, topk_probs, topk_indices)
+            else:
+                out = self._flash_forward(x_heads, topk_probs, topk_indices)
         else:
             out = torch.zeros_like(x_heads)
 
