@@ -10,6 +10,10 @@ with k = 1 / sqrt(4 * C). AITER's mhc_pre_dsv4 / mhc_post_dsv4 compute the same 
 - the RMSNorm's learned per-modality weight (w + 1) folded into phi (one phi per modality; the
   block keeps tokens grouped by modality, so each modality is one contiguous segment);
 - scale = a * k per group, base = the biases, pre_eps = 0, post multiplier 2;
+- hc_sinkhorn_eps = 0: AITER adds its eps to every entry after the first normalization, which
+  turns the exact zeros MAGI's (global-max, eps-in-denominator) Sinkhorn keeps on near-permutation
+  matrices into mass that 20 iterations inflate (0.1-0.3 rel. on real activations); with 0 the two
+  agree to 1e-4 (AITER's per-row max keeps every row sum >= 1);
 - the 4x4 residual logits transposed: AITER normalizes rows then columns and mixes with
   comb[h, j] over h, which on the transposed matrix is MAGI's column-then-row Sinkhorn mixing
   with res[i, j] over j.
@@ -61,7 +65,7 @@ def pre(layer, s: torch.Tensor, group_sizes, which: str):
     T, n, C = s.shape
     if len(fns) == 1:  # layers without modality-specific weights: one shared norm weight
         p, c, x = mhc_pre_dsv4(
-            s, fns[0], scale, base, rms_eps=eps, hc_pre_eps=0.0, hc_sinkhorn_eps=1e-12,
+            s, fns[0], scale, base, rms_eps=eps, hc_pre_eps=0.0, hc_sinkhorn_eps=0.0,
             hc_post_mult_value=2.0, sinkhorn_repeat=20,
         )
         return p.view(T, n, 1), c, x
@@ -79,7 +83,7 @@ def pre(layer, s: torch.Tensor, group_sizes, which: str):
             base,
             rms_eps=eps,
             hc_pre_eps=0.0,
-            hc_sinkhorn_eps=1e-12,
+            hc_sinkhorn_eps=0.0,
             hc_post_mult_value=2.0,
             sinkhorn_repeat=20,
         )
@@ -141,9 +145,16 @@ def check_layer(layer, hidden_states, modality_dispatcher):
     def rel(a, b):
         return ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30)).item()
 
+    index = len(_checked) - 1
+    res_rel = rel(c.transpose(1, 2), h_res)
+    dump = os.environ.get("MAGI2_MHC_DUMP")
+    if dump and res_rel > 1e-2 and (not dist.is_initialized() or dist.get_rank() == 0):
+        os.makedirs(dump, exist_ok=True)
+        torch.save({"layer": index, "s": s.cpu(), "groups": modality_dispatcher.group_size_cpu},
+                   os.path.join(dump, f"layer{index:02d}.pt"))
     if not dist.is_initialized() or dist.get_rank() == 0:
         print(
-            f"[mhc check] layer {getattr(layer, '_magi2_index', '?')} T {T} groups {modality_dispatcher.group_size_cpu} "
+            f"[mhc check] layer {index} T {T} groups {modality_dispatcher.group_size_cpu} "
             f"|s| {s.float().abs().max().item():.3g} x_in rel {rel(x_new, x_ref):.2e} post rel {rel(p.squeeze(-1), h_post):.2e} "
             f"res rel {rel(c.transpose(1, 2), h_res):.2e} stream rel {rel(s_new, s_ref):.2e}",
             flush=True,
