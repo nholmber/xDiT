@@ -102,7 +102,73 @@ def moe_finish(group: dist.ProcessGroup, compute_rows) -> torch.Tensor:
     return out[0]
 
 
+def moe_finish_overlapped(group: dist.ProcessGroup, compute_rows, between):
+    """`moe_finish` that runs `between()` after pushing this rank's MoE outputs and before waiting
+    for the peers' outputs, so it overlaps the return transfer. Returns ([S, H_moe, d], between())."""
+    from xfuser.core.distributed.sdma import transport, ulysses
+
+    state = ulysses._state(group)
+    c = state.open
+    if c is None or c.rccl or c.exchange.groups != 1:
+        out = moe_finish(group, compute_rows)
+        return out, between()
+    state.open = None
+    g = transport.group_for(group)
+    ex = c.exchange
+    P, r, b, d = g.world, g.rank, ex.batch, ex.head_dim
+    inbox, outbox, elt = ulysses._buffers(g, ex)
+    stream = torch.cuda.current_stream()
+    c.call.wait(0, stream)
+    h, s = ex.sizes[0][0], ex.rows[0]
+    x = ulysses._inbox(inbox, ex.inbox_offsets[0][0], b, ex.inbox_rows(0), h, d, ex.dtype)  # [b, P*s, h, d]
+    out = compute_rows(x[0]).unsqueeze(0)
+    if out.dtype != ex.dtype:
+        out = out.to(ex.dtype)
+    out = out.contiguous()
+    route = g.route((ex, "out", 0), lambda: ulysses._out_copies(g, ex, 0, outbox, elt), ulysses.MAX_HEAD_GROUPS)
+    c.call.send(route, out, stream)
+    ulysses._outbox(outbox, ex, 0, elt)[r].copy_(out.view(b, P, s, h, d)[:, r])
+    state.held = [out]
+    extra = between()
+    result = torch.empty(b, s, P, ex.heads[0], d, dtype=ex.dtype, device=inbox.local.device)
+    c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
+    result[:, :, :, 0:h].copy_(ulysses._outbox(outbox, ex, 0, elt).permute(1, 2, 0, 3, 4))
+    c.call.end()
+    return result.view(b, s, P * ex.heads[0], d)[0], extra
+
+
 def moe(x_heads, group, compute_rows):
     """Expert-parallel MoE round trip: x_heads [S, H_moe, d] -> [S, H_moe, d]. `compute_rows(x)` gets
     this rank's heads for every rank's tokens, [P*S, H_moe/P, d], and returns the MoE output alike."""
     return head_round_trip(x_heads, lambda x, offset, heads: compute_rows(x), group, 1)
+
+
+def early_kv_enabled() -> bool:
+    return _flag("MAGI2_SDMA_EARLY_KV")
+
+
+def attention_kv_first(kv_fn, q_fn, group: dist.ProcessGroup, attend_rows) -> torch.Tensor:
+    """Ulysses attention that sends K and V as soon as `kv_fn()` has produced them and computes Q
+    (`q_fn()`) while they are in flight. k, v, q are [T, H, d]; returns [T, H, d]. The exchange carries
+    (K, V, Q) in that order; all three have T rows and H heads, so the output assembly is unchanged."""
+    from xfuser.core.distributed.sdma import ulysses
+
+    world = dist.get_world_size(group)
+    k, v = kv_fn()
+    T, H, d = k.shape
+    h = H // world
+    ex = ulysses.Exchange.make(world, 1, d, k.dtype, [T, T, T], [h, h, h], [(0, 0)] * 3, 1)
+    ulysses.begin(group, ex, _rccl())
+
+    def pieces(x):
+        return ulysses.pieces_from_heads(x.unsqueeze(0).transpose(1, 2), world, 0, h)
+
+    ulysses.send(group, 0, ulysses.pack_group([pieces(k), pieces(v)]), tensors=(0, 1))
+    q = q_fn()
+    ulysses.send(group, 0, ulysses.pack_group([pieces(q)]), tensors=(2,))
+
+    def attend(kv, vv, qv):
+        rows = [t.transpose(1, 2)[0] for t in (qv, kv, vv)]
+        return attend_rows(*rows, 0, h).unsqueeze(0).transpose(1, 2)
+
+    return ulysses.finish(group, attend)[0]

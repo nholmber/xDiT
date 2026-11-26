@@ -2413,6 +2413,54 @@ class Attention(nn.Module):
             config.head_dim, num_modality=config.num_modality, out_dtype=torch.float32
         )
 
+    def _qkv_rows(self, x, modality_dispatcher, start, end):
+        """Rows [start, end) of linear_qkv's output (Q is [0, q_size), K/V after it)."""
+        lin = self.linear_qkv
+        weight = lin.weight.view(lin.num_experts, lin.out_features, lin.in_features)[:, start:end]
+        bias = None if lin.bias is None else lin.bias.view(lin.num_experts, lin.out_features)[:, start:end]
+        if lin.num_experts == 1:
+            return F.linear(x, weight[0], None if bias is None else bias[0])
+        return _torch_grouped_linear(x, weight, bias, modality_dispatcher.group_size_cpu)
+
+    def _forward_early_kv(self, x, rope, varlen_handler, md):
+        """Attention with K/V projected and sent first; Q (and the gate) computed while they move."""
+        T = x.size(0)
+        H, D, hd = self.num_heads_q, self.head_dim, self.q_size
+        sin_emb, cos_emb = rope.tensor_split(2, -1)
+        sinks = _attention_sinks_for_cp(self.sinks)
+        held = {}
+        cu_q, cu_k = varlen_handler.cu_seqlens_q, varlen_handler.cu_seqlens_k
+        max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+        max_k = int((cu_k[1:] - cu_k[:-1]).max().item())
+
+        def kv_fn():
+            kv = self._qkv_rows(x, md, hd, hd + 2 * self.kv_size)
+            return _rocm_qk.kv_norm_rope(kv, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
+                                         cos_emb, sin_emb, H, D)
+
+        def q_fn():
+            q_in = self._qkv_rows(x, md, 0, hd)
+            held["g"] = self.linear_g(x, modality_dispatcher=md)
+            return _rocm_qk.q_norm_rope(q_in, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
+                                        cos_emb, sin_emb, H, D)
+
+        def attend_rows(qq, kk, vv, offset, heads):
+            return _fa3_varlen_func_with_sink_inference(
+                qq, kk, vv,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                max_seqlen_q=max_q,
+                max_seqlen_k=max_k,
+                softcap=self.config.attn_softcap,
+                sink=None if sinks is None else sinks[:, offset : offset + heads].float(),
+                sink_layout="sh",
+                deterministic=False,
+            )
+
+        out = _rocm_sdma.attention_kv_first(kv_fn, q_fn, psm.get_parallel_group("cp"), attend_rows)
+        out = _rocm_qk.gate_permute(out, held["g"].view(T, H), md.permute_mapping)
+        return self.linear_proj(out, modality_dispatcher=md)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2422,6 +2470,16 @@ class Attention(nn.Module):
         cp_split_sizes: torch.Tensor,
     ) -> torch.Tensor:
         x = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher)
+        if (
+            _rocm_qk.enabled()
+            and self.num_heads_q == self.num_heads_kv
+            and _rocm_sdma.early_kv_enabled()
+            and _rocm_sdma.ulysses_enabled()
+            and psm.get_world_size("cp") > 1
+            and varlen_handler.cu_seqlens_q is not None
+            and len(set(cp_split_sizes.tolist())) == 1
+        ):
+            return self._forward_early_kv(x, rope, varlen_handler, modality_dispatcher)
         g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
         qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
         if _rocm_qk.enabled() and self.num_heads_q == self.num_heads_kv:
@@ -2859,6 +2917,24 @@ class MultiHeadMoELayer(nn.Module):
         )
         return fc1, fc2
 
+    def _shared_expert_fc1_act(self, norm_output, modality_dispatcher):
+        x1 = self.shared_expert_fc1(norm_output)
+        x2 = self.modality_specific_shared_expert_fc1(norm_output, modality_dispatcher=modality_dispatcher)
+        x = self.activation_func(torch.concat([x1, x2], dim=-1))
+        return x.split(
+            [
+                self.config.shared_expert_intermediate_sizes,
+                self.config.modality_specific_expert_intermediate_sizes,
+            ],
+            dim=-1,
+        )
+
+    def _shared_expert_fc2(self, hidden, modality_dispatcher):
+        x1, x2 = hidden
+        return self.shared_expert_fc2(x1) + self.modality_specific_shared_expert_fc2(
+            x2.contiguous(), modality_dispatcher=modality_dispatcher
+        )
+
     def _shared_expert_forward(
         self, norm_output: torch.Tensor, modality_dispatcher: ModalityDispatcher
     ) -> torch.Tensor:
@@ -2898,8 +2974,14 @@ class MultiHeadMoELayer(nn.Module):
                 )
             group = psm.get_parallel_group("ep")
             _rocm_sdma.moe_send(x_heads.contiguous(), group)
-            shared = self._shared_expert_forward(norm_output, modality_dispatcher)
-            out = _rocm_sdma.moe_finish(group, moe._compute_local_heads)
+            # fc1 + activation of the shared experts while the dispatch lands, fc2 while the
+            # MoE outputs travel back.
+            hidden = self._shared_expert_fc1_act(norm_output, modality_dispatcher)
+            out, shared = _rocm_sdma.moe_finish_overlapped(
+                group,
+                moe._compute_local_heads,
+                lambda: self._shared_expert_fc2(hidden, modality_dispatcher),
+            )
             if moe.ep_pad_heads > 0:
                 out = out[:, : moe.num_heads, :]
             moe_out = self.merge_linear(out.reshape(-1, moe.num_heads * moe.d_head))
