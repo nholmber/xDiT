@@ -44,6 +44,11 @@ from xfuser.model_executor.models.magi2.rocm import mhc as _rocm_mhc
 from xfuser.model_executor.models.magi2.rocm import qk_rope as _rocm_qk
 from xfuser.model_executor.models.magi2.rocm import fp8_linear as _rocm_fp8
 from xfuser.model_executor.models.magi2.rocm import mxfp6_fake as _rocm_mxfp6
+from xfuser.model_executor.models.magi2.rocm import attn_return as _rocm_ret
+from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _rocm_a6w6
+from xfuser.model_executor.models.magi2.rocm import flydsl_gate_quant as _rocm_gq
+from xfuser.model_executor.models.magi2.rocm import proj_consumer as _rocm_pc
+from xfuser.model_executor.models.magi2.rocm.attention import _varlen as _rocm_varlen
 from xfuser.model_executor.models.magi2.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
@@ -2483,6 +2488,42 @@ class Attention(nn.Module):
                 deterministic=False,
             )
 
+        a6 = self._a6w6_proj()
+        if _rocm_pc.enabled() and a6 is not None and sinks is not None:
+            h = H // peers
+            L = _rocm_pc.Layout(peers, T, h, D)
+            lse_sink = torch.logsumexp(sinks[:, :h].float(), dim=0).contiguous()
+            group = psm.get_parallel_group("cp")
+
+            def aux_fn():
+                return _rocm_pc.pack_aux(held["g"].view(T, H), md.permute_mapping, L)
+
+            def attend_pack(qq, kk, vv, aux_box, local):
+                o, lse = _rocm_varlen(qq, kk, vv, cu_q, cu_k, max_q, max_k, D**-0.5, False)
+                _rocm_pc.fold_gate_quant(o.contiguous(), lse, lse_sink, aux_box, L, local)
+
+            inbox, local, flags, reset = _rocm_sdma.attention_consumer_return(
+                kv_fn, q_fn, aux_fn, group, attend_pack, L
+            )
+            out = _rocm_pc.consumer_gemm(a6, inbox, local, L, flags, 1, dist.get_rank(group))
+            reset()
+            return out
+        if _rocm_ret.enabled() and not torch.is_grad_enabled():
+            h = H // peers
+            lse_sink = None if sinks is None else torch.logsumexp(sinks[:, :h].float(), dim=0).contiguous()
+
+            def attend_pack(qq, kk, vv):
+                o, lse = _rocm_varlen(qq, kk, vv, cu_q, cu_k, max_q, max_k, D**-0.5, False)
+                return _rocm_ret.fold_quant(o, lse, lse_sink, peers)
+
+            box = _rocm_sdma.attention_kv_first_packed_return(
+                kv_fn, q_fn, psm.get_parallel_group("cp"), attend_pack, _rocm_ret.block_bytes(T, h, D)
+            )
+            if a6 is not None:
+                a, a_scale = _rocm_gq.gate_permute_mxfp6(box, held["g"].view(T, H), md.permute_mapping, peers, T, H, D)
+                return a6.gemm(a, a_scale, T)
+            out = _rocm_ret.gate_permute_fp8(box, held["g"].view(T, H), md.permute_mapping, peers, T, H, D)
+            return self._proj(out, md)
         out, out_peers = _rocm_sdma.attention_kv_first_peer_major(
             kv_fn, q_fn, psm.get_parallel_group("cp"), attend_rows
         )
@@ -2494,7 +2535,24 @@ class Attention(nn.Module):
                     self.linear_proj.weight.data = _rocm_mxfp6.fake_mxfp6(self.linear_proj.weight.data)
                 self.linear_proj._fake_mxfp6 = True
             out = _rocm_mxfp6.fake_mxfp6(out)
+        return self._proj(out, md)
+
+    def _proj(self, out, md):
+        """linear_proj; A6W6 (MXFP6, FlyDSL) for the shared-weight layers with MAGI2_A6W6_PROJ=1."""
+        a6 = self._a6w6_proj()
+        if a6 is not None:
+            return a6(out)
         return self.linear_proj(out, modality_dispatcher=md)
+
+    def _a6w6_proj(self):
+        """The A6W6 linear_proj (MAGI2_A6W6_PROJ=1, shared-weight layers, inference), else None."""
+        lin = self.linear_proj
+        if not (_rocm_a6w6.enabled() and lin.num_experts == 1 and lin.bias is None and not torch.is_grad_enabled()):
+            return None
+        a6 = getattr(lin, "_a6w6", None)
+        if a6 is None:
+            a6 = lin._a6w6 = _rocm_a6w6.A6W6Linear(lin.weight.view(lin.out_features, lin.in_features))
+        return a6
 
     def forward(
         self,

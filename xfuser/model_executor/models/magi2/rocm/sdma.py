@@ -220,6 +220,129 @@ def attention_kv_first_peer_major(kv_fn, q_fn, group: dist.ProcessGroup, attend_
     return ulysses._outbox(outbox, ex, 0, elt)[:, 0], P
 
 
+def attention_kv_first_packed_return(kv_fn, q_fn, group: dist.ProcessGroup, attend_pack, block_bytes: int):
+    """attention_kv_first_peer_major whose return trip carries what `attend_pack(q, k, v)` packs: a uint8
+    send buffer of P blocks of `block_bytes`, block p for rank p (e.g. the FP8 output and its scales).
+    Each block goes to its rank's outbox as one copy; returns this rank's outbox, uint8 [P, block_bytes]
+    (block p from rank p), valid until the next exchange on `group`. Not over RCCL."""
+    from xfuser.core.distributed.sdma import transport, ulysses
+
+    world = dist.get_world_size(group)
+    k, v = kv_fn()
+    _, T, h, d = k.shape
+    ex = ulysses.Exchange.make(world, 1, d, k.dtype, [T, T, T], [h, h, h], [(0, 0)] * 3, 1)
+    if _rccl():
+        raise RuntimeError("the packed attention return needs the SDMA transport")
+    ulysses.begin(group, ex)
+    state = ulysses._state(group)
+    c = state.open
+    if c.rccl:
+        state.open = None
+        raise RuntimeError("the packed attention return needs the SDMA transport (graph capture?)")
+    ulysses.send(group, 0, k.view(-1), tensors=(0,))
+    ulysses.send(group, 0, v.view(-1), tensors=(1,))
+    q = q_fn()
+    ulysses.send(group, 0, q.view(-1), tensors=(2,))
+    state.open = None
+    g = transport.group_for(group)
+    P, r = g.world, g.rank
+    inbox, outbox, elt = ulysses._buffers(g, ex)
+    assert P * block_bytes <= outbox.nbytes, (P, block_bytes, outbox.nbytes)
+    stream = torch.cuda.current_stream()
+    c.call.wait(0, stream)
+    offs = ex.inbox_offsets[0]
+    kr, vr, qr = (ulysses._inbox(inbox, offs[t], 1, ex.inbox_rows(t), h, d, ex.dtype)[0] for t in range(3))
+    packed = attend_pack(qr, kr, vr)
+    B = block_bytes
+
+    def copies():
+        return [[(p * B, outbox, r * B, B)] for p in g.peers]
+
+    route = g.route((ex, "out_packed", B), copies, ulysses.MAX_HEAD_GROUPS)
+    c.call.send(route, packed, stream)
+    box = outbox.local[: P * B].view(P, B)
+    box[r].copy_(packed.view(P, B)[r])
+    state.held = [packed]
+    c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
+    c.call.end()
+    return box
+
+
+def attention_consumer_return(kv_fn, q_fn, aux_fn, group: dist.ProcessGroup, attend_pack, layout):
+    """Early-KV Ulysses attention whose return trip feeds a consumer GEMM (proj_consumer.py).
+
+    Sends K, V, then this owner's aux blocks (`aux_fn()` -> uint8 [P, aux_bytes] after Q's
+    projection, unflagged: Q's flag covers it), then Q. `attend_pack(q, k, v, aux_box, out)` fills
+    the local send buffer `out` (layout: Layout) from the attention output; each destination's codes
+    and scales go to its return inbox with one flagged route. Does not wait for the return: returns
+    (inbox, local, flags_ptr, reset), the consumer GEMM waits on the flag words at flags_ptr (word s
+    = rank s) for value 1, and `reset()` zeroes them after it (stream-ordered). Not over RCCL."""
+    from xfuser.core.distributed.sdma import transport, ulysses
+
+    L = layout
+    world = dist.get_world_size(group)
+    k, v = kv_fn()
+    _, T, h, d = k.shape
+    ex = ulysses.Exchange.make(world, 1, d, k.dtype, [T, T, T], [h, h, h], [(0, 0)] * 3, 1)
+    if _rccl():
+        raise RuntimeError("the consumer return needs the SDMA transport")
+    ulysses.begin(group, ex)
+    state = ulysses._state(group)
+    c = state.open
+    if c.rccl:
+        state.open = None
+        raise RuntimeError("the consumer return needs the SDMA transport (graph capture?)")
+    g = transport.group_for(group)
+    P, r = g.world, g.rank
+    aux_in = g.buffer("magi2_aux", P * L.aux_bytes)
+    ret = g.buffer("magi2_ret", L.nbytes)
+    local = _local(g, "magi2_ret_local", L.nbytes)
+    stream = torch.cuda.current_stream()
+    ulysses.send(group, 0, k.view(-1), tensors=(0,))
+    ulysses.send(group, 0, v.view(-1), tensors=(1,))
+    q = q_fn()
+    aux = aux_fn()
+    A = L.aux_bytes
+    aux_route = g.route(("magi2_aux", A), lambda: [[(p * A, aux_in, r * A, A)] for p in g.peers], None)
+    c.call.send(aux_route, aux, stream)
+    aux_box = aux_in.local[: P * A].view(P, A)
+    aux_box[r].copy_(aux[r])
+    ulysses.send(group, 0, q.view(-1), tensors=(2,))
+    state.open = None
+    inbox, _, _ = ulysses._buffers(g, ex)
+    c.call.wait(0, stream)
+    offs = ex.inbox_offsets[0]
+    kr, vr, qr = (ulysses._inbox(inbox, offs[t], 1, ex.inbox_rows(t), h, d, ex.dtype)[0] for t in range(3))
+    attend_pack(qr, kr, vr, aux_box, local)
+
+    def copies():
+        return [[(p * L.Bc, ret, r * L.Bc, L.Bc), (L.Soff + p * L.Bs, ret, L.Soff + r * L.Bs, L.Bs)] for p in g.peers]
+
+    ch = ulysses.MAX_HEAD_GROUPS
+    route = g.route(("magi2_ret", L.key()), copies, ch)
+    c.call.send(route, local, stream)
+    state.held = [aux]
+    c.call.end()
+    words = g._flags.local[ch * P * 4 : (ch + 1) * P * 4]
+
+    def reset():
+        words.zero_()
+
+    return ret.local, local, g._flags.ptr + ch * P * 4, reset
+
+
+_locals = {}
+
+
+def _local(g, name, nbytes):
+    """A plain device buffer per (group, name), grown on demand."""
+    key = (id(g), name)
+    buf = _locals.get(key)
+    if buf is None or buf.numel() < nbytes:
+        buf = _locals[key] = torch.zeros(nbytes, dtype=torch.uint8, device=g.device)
+    return buf
+
+
 def moe_send_peer_major(buf: torch.Tensor, group: dist.ProcessGroup, head_dim: int) -> None:
     """Start the EP dispatch of a send buffer already in the exchange layout, [P, S, h*d] (rank p's
     heads in buf[p]): it is sent as it is, no packing copy."""
