@@ -104,6 +104,9 @@ class xFuserMagi2PreviewModel(xFuserModel):
         for key, value in _OFFLOAD_DEFAULTS.items():
             os.environ.setdefault(key, value)
         name = "magi2_refiner.json" if _refiner_size() else "magi2_preview.json"
+        if _refiner_size():
+            # The first rank gathers and decodes the 1080p video: keep the text encoder off it.
+            os.environ.setdefault("MAGI2_TEXT_ENC_RANK", "last")
         cfg = load_config(os.path.join(_MAGI2_DIR, "configs", name))
         world = dist.get_world_size()
         cp = self.config.ulysses_degree or 1
@@ -200,9 +203,30 @@ class xFuserMagi2PreviewModel(xFuserModel):
     def _get_runtime_state_pipeline(self):
         return None  # not a diffusers pipeline; xDiT keeps an external runtime state
 
+    def _warm_text_encoder(self) -> None:
+        """Encode a dummy prompt once at load time: the first call of the Qwen3.5 encoder in a process
+        spends ~5-20 s on one-time setup (hipBLASLt heuristics per GEMM shape, torch op dispatch,
+        MIOpen conv search, Triton JIT), which otherwise lands on the first request. MAGI2_WARM_TEXT_ENC=0
+        skips it."""
+        if os.environ.get("MAGI2_WARM_TEXT_ENC", "1") != "1":
+            return
+        import time
+
+        t = time.perf_counter()
+        engine = self.pipe.engine
+        # Every rank: the source rank encodes, all ranks take the broadcast, so the group's RCCL
+        # communicator (created lazily on the first collective) is set up here as well.
+        engine.get_text_embedding(
+            "A short warm-up prompt about a quiet forest, so the encoder's kernels are set up before the "
+            "first request.")
+        torch.cuda.synchronize()
+        log(f"MAGI-2: text encoder and its broadcast warmed up in {time.perf_counter() - t:.1f} s")
+
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
         from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
         from xfuser.model_executor.models.magi2.rocm import vae as rocm_vae
+
+        self._warm_text_encoder()
 
         if rocm_vae.enabled():
             self._enable_parallel_vae()

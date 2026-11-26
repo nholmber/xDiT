@@ -53,9 +53,18 @@ def sliding_window_decode(vae, z: torch.Tensor, group: dist.ProcessGroup) -> Opt
         num_frames += pad
 
     windows = _windows(num_frames, first, step)
+    # The rank holding the text encoder (MAGI2_TEXT_ENC_RANK=last, the 1080p setting) has no room for a
+    # 1080p window: the others decode.
+    decoders = list(range(world))
+    if os.environ.get("MAGI2_TEXT_ENC_RANK", "first") == "last" and world > 1:
+        decoders = decoders[:-1]
+
+    def owner_of(w):
+        return decoders[w % len(decoders)]
+
     mine = {}
     for w, (left, right, is_first, front, back) in enumerate(windows):
-        if w % world != rank:
+        if owner_of(w) != rank:
             continue
         out = vae.decoder(z[:, :, left:right], is_first_chunk=is_first)
         t = out.shape[2]
@@ -64,7 +73,7 @@ def sliding_window_decode(vae, z: torch.Tensor, group: dist.ProcessGroup) -> Opt
     # Gather to the first rank, window by window: the shape first, then the frames.
     chunks = []
     for w in range(len(windows)):
-        owner = w % world
+        owner = owner_of(w)
         if owner == rank and rank == 0:
             chunks.append(mine[w])
         elif owner == rank:
