@@ -66,6 +66,23 @@ def flydsl2_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_in
     return out.view(S, H, D)
 
 
+def flydsl_mx8_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+    """The fused MXFP8 FlyDSL kernel (rocm/flydsl_mhmoe_mx8.py): weights quantized once at first use."""
+    from . import flydsl_mhmoe_mx8 as mx8
+
+    if getattr(moe, "_mx8", None) is None:
+        with torch.no_grad():
+            moe._mx8 = mx8.prepare(moe.W_gate, moe.W_up, moe.W_down)
+    S, H, D = x_heads.shape
+    K = topk_indices.shape[-1]
+    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
+    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
+    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    out = torch.empty(S * H, D, device=x_heads.device, dtype=x_heads.dtype)
+    mx8.moe(x_heads.reshape(S * H, D).contiguous(), moe._mx8, topk_w, topk_ids, out, swiglu_limit=SWIGLU_LIMIT)
+    return out.view(S, H, D)
+
+
 def aiter_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
     """x_heads [S, H, D]; topk_probs / topk_indices [H, S, K] (per-head expert ids). Returns [S, H, D]."""
     from aiter import ActivationType, QuantType
