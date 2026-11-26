@@ -172,3 +172,95 @@ def attention_kv_first(kv_fn, q_fn, group: dist.ProcessGroup, attend_rows) -> to
         return attend_rows(*rows, 0, h).unsqueeze(0).transpose(1, 2)
 
     return ulysses.finish(group, attend)[0]
+
+
+def attention_kv_first_peer_major(kv_fn, q_fn, group: dist.ProcessGroup, attend_rows):
+    """attention_kv_first without the exchange's layout copies: kv_fn / q_fn produce K, V, Q already in
+    the send layout, peer-major [P, T, h, d] (head p*h + i at [p, :, i]), which are sent as they are, and
+    the result is the outbox itself, peer-major [P, T, h, d], valid until the next exchange on `group`.
+    Returns (out, peers): peers is P for the outbox layout, 1 when RCCL ran it ([T, H, d])."""
+    from xfuser.core.distributed.sdma import transport, ulysses
+
+    world = dist.get_world_size(group)
+    k, v = kv_fn()
+    _, T, h, d = k.shape
+    ex = ulysses.Exchange.make(world, 1, d, k.dtype, [T, T, T], [h, h, h], [(0, 0)] * 3, 1)
+    ulysses.begin(group, ex, _rccl())
+    ulysses.send(group, 0, k.view(-1), tensors=(0,))
+    ulysses.send(group, 0, v.view(-1), tensors=(1,))
+    q = q_fn()
+    ulysses.send(group, 0, q.view(-1), tensors=(2,))
+
+    state = ulysses._state(group)
+    c = state.open
+    if c.rccl:
+        def attend(kv, vv, qv):
+            rows = [t.transpose(1, 2)[0] for t in (qv, kv, vv)]
+            return attend_rows(*rows, 0, h).unsqueeze(0).transpose(1, 2)
+
+        return ulysses.finish(group, attend)[0], 1
+    state.open = None
+    g = transport.group_for(group)
+    P, r, b = g.world, g.rank, ex.batch
+    inbox, outbox, elt = ulysses._buffers(g, ex)
+    stream = torch.cuda.current_stream()
+    c.call.wait(0, stream)
+    offs = ex.inbox_offsets[0]
+    kr, vr, qr = (ulysses._inbox(inbox, offs[t], b, ex.inbox_rows(t), h, d, ex.dtype)[0] for t in range(3))
+    out = attend_rows(qr, kr, vr, 0, h).unsqueeze(0)
+    if out.dtype != ex.dtype:
+        out = out.to(ex.dtype)
+    out = out.contiguous()
+    route = g.route((ex, "out", 0), lambda: ulysses._out_copies(g, ex, 0, outbox, elt), ulysses.MAX_HEAD_GROUPS)
+    c.call.send(route, out, stream)
+    ulysses._outbox(outbox, ex, 0, elt)[r].copy_(out.view(b, P, T, h, d)[:, r])
+    state.held = [out]
+    c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
+    c.call.end()
+    return ulysses._outbox(outbox, ex, 0, elt)[:, 0], P
+
+
+def moe_send_peer_major(buf: torch.Tensor, group: dist.ProcessGroup, head_dim: int) -> None:
+    """Start the EP dispatch of a send buffer already in the exchange layout, [P, S, h*d] (rank p's
+    heads in buf[p]): it is sent as it is, no packing copy."""
+    from xfuser.core.distributed.sdma import ulysses
+
+    world = dist.get_world_size(group)
+    P, S, hd = buf.shape
+    d = head_dim
+    ex = ulysses.Exchange.make(world, 1, d, buf.dtype, [S], [hd // d], [(0, 0)], 1)
+    ulysses.begin(group, ex, _rccl())
+    ulysses.send(group, 0, buf.view(-1))
+
+
+def moe_finish_peer_major(group: dist.ProcessGroup, compute_rows, between):
+    """moe_finish_overlapped returning the outbox itself, peer-major [P, S, h*d] (rank p's heads in
+    out[p]), valid until the next exchange on `group`; (out, between()). RCCL: out is [S, P*h*d]."""
+    from xfuser.core.distributed.sdma import transport, ulysses
+
+    state = ulysses._state(group)
+    c = state.open
+    if c is None or c.rccl or c.exchange.groups != 1:
+        out, extra = moe_finish_overlapped(group, compute_rows, between)
+        return out.reshape(out.shape[0], -1), extra
+    state.open = None
+    g = transport.group_for(group)
+    ex = c.exchange
+    P, r, b, d = g.world, g.rank, ex.batch, ex.head_dim
+    inbox, outbox, elt = ulysses._buffers(g, ex)
+    stream = torch.cuda.current_stream()
+    c.call.wait(0, stream)
+    h, s = ex.sizes[0][0], ex.rows[0]
+    x = ulysses._inbox(inbox, ex.inbox_offsets[0][0], b, ex.inbox_rows(0), h, d, ex.dtype)
+    out = compute_rows(x[0]).unsqueeze(0)
+    if out.dtype != ex.dtype:
+        out = out.to(ex.dtype)
+    out = out.contiguous()
+    route = g.route((ex, "out", 0), lambda: ulysses._out_copies(g, ex, 0, outbox, elt), ulysses.MAX_HEAD_GROUPS)
+    c.call.send(route, out, stream)
+    ulysses._outbox(outbox, ex, 0, elt)[r].copy_(out.view(b, P, s, h, d)[:, r])
+    state.held = [out]
+    extra = between()
+    c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
+    c.call.end()
+    return ulysses._outbox(outbox, ex, 0, elt)[:, 0].reshape(P, s, h * d), extra

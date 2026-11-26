@@ -2456,16 +2456,18 @@ class Attention(nn.Module):
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
         max_k = int((cu_k[1:] - cu_k[:-1]).max().item())
 
+        peers = psm.get_world_size("cp")
+
         def kv_fn():
             kv = self._qkv_rows(x, md, hd, hd + 2 * self.kv_size)
             return _rocm_qk.kv_norm_rope(kv, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
-                                         cos_emb, sin_emb, H, D)
+                                         cos_emb, sin_emb, H, D, peers=peers)
 
         def q_fn():
             q_in = self._qkv_rows(x, md, 0, hd)
             held["g"] = self.linear_g(x, modality_dispatcher=md)
             return _rocm_qk.q_norm_rope(q_in, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
-                                        cos_emb, sin_emb, H, D)
+                                        cos_emb, sin_emb, H, D, peers=peers)
 
         def attend_rows(qq, kk, vv, offset, heads):
             return _fa3_varlen_func_with_sink_inference(
@@ -2480,8 +2482,10 @@ class Attention(nn.Module):
                 deterministic=False,
             )
 
-        out = _rocm_sdma.attention_kv_first(kv_fn, q_fn, psm.get_parallel_group("cp"), attend_rows)
-        out = _rocm_qk.gate_permute(out, held["g"].view(T, H), md.permute_mapping)
+        out, out_peers = _rocm_sdma.attention_kv_first_peer_major(
+            kv_fn, q_fn, psm.get_parallel_group("cp"), attend_rows
+        )
+        out = _rocm_qk.gate_permute(out, held["g"].view(T, H), md.permute_mapping, peers=out_peers)
         return self.linear_proj(out, modality_dispatcher=md)
 
     def forward(
@@ -2940,6 +2944,32 @@ class MultiHeadMoELayer(nn.Module):
         )
         return fc1, fc2
 
+    def _forward_ep_peer_major(self, norm_output, modality_dispatcher):
+        """The expert-parallel MoE without the exchange's layout copies: split_linear's output columns,
+        one block per EP rank, are computed straight into the send buffer [P, S, cols]; the MoE output
+        comes back peer-major in the outbox and merge_linear reads it there as P accumulating GEMMs
+        over its column blocks, into the shared experts' result (fc1 overlaps the dispatch, fc2 the
+        return)."""
+        moe = self.moe_mlp
+        P = moe.ep_size
+        group = psm.get_parallel_group("ep")
+        w_split = self.split_linear.weight.view(self.split_linear.out_features, self.split_linear.in_features)
+        w_merge = self.merge_linear.weight.view(self.merge_linear.out_features, self.merge_linear.in_features)
+        cols = w_split.shape[0] // P
+        buf = norm_output.new_empty(P, norm_output.shape[0], cols)
+        for p in range(P):
+            torch.mm(norm_output, w_split[p * cols : (p + 1) * cols].t(), out=buf[p])
+        _rocm_sdma.moe_send_peer_major(buf, group, moe.d_head)
+        hidden = self._shared_expert_fc1_act(norm_output, modality_dispatcher)
+        out, shared = _rocm_sdma.moe_finish_peer_major(
+            group, moe._compute_local_heads, lambda: self._shared_expert_fc2(hidden, modality_dispatcher)
+        )
+        if out.dim() == 3:
+            for p in range(P):
+                shared.addmm_(out[p], w_merge[:, p * cols : (p + 1) * cols].t())
+            return shared
+        return shared.addmm_(out, w_merge.t())
+
     def _shared_expert_fc1_act(self, norm_output, modality_dispatcher):
         # swiglu7 pairs interleaved (gate, up) columns and both halves have even width, so the
         # activation of the concatenation is the concatenation of the activations: no concat/split.
@@ -2982,8 +3012,17 @@ class MultiHeadMoELayer(nn.Module):
         norm_output = self.pre_norm(
             hidden_states, modality_dispatcher=modality_dispatcher
         )
-        moe_input = self.split_linear(norm_output)
         moe = self.moe_mlp
+        if (
+            moe.ep_size > 1
+            and moe.ep_pad_heads == 0
+            and _rocm_sdma.ep_enabled()
+            and _rocm_sdma.overlap_enabled()
+            and self.split_linear.num_experts == 1
+            and self.merge_linear.num_experts == 1
+        ):
+            return self._forward_ep_peer_major(norm_output, modality_dispatcher)
+        moe_input = self.split_linear(norm_output)
         if moe.ep_size > 1 and _rocm_sdma.ep_enabled() and _rocm_sdma.overlap_enabled():
             # Dispatch on the SDMA engines while the shared experts compute.
             x_heads = moe_input.view(-1, moe.num_heads, moe.d_head)

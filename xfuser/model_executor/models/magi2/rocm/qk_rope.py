@@ -25,7 +25,7 @@ def _qk_norm_rope_kernel(
     q_ptr, k_ptr, v_ptr,
     T, stride_q, stride_kv, stride_cs, eps, weight_bias,
     H: tl.constexpr, D: tl.constexpr, RO_HALF: tl.constexpr, HALF_P2: tl.constexpr, BLOCK_T: tl.constexpr,
-    DO_Q: tl.constexpr, DO_KV: tl.constexpr,
+    DO_Q: tl.constexpr, DO_KV: tl.constexpr, PEERS: tl.constexpr,
 ):
     # RoPE rotates the first 2*RO_HALF dims as rotate-half (x1 = [0, RO_HALF), x2 = [RO_HALF,
     # 2*RO_HALF)); dims [2*RO_HALF, D) pass through. RMS is over all D dims.
@@ -44,7 +44,8 @@ def _qk_norm_rope_kernel(
     t64 = t[:, None].to(tl.int64)
     cos = tl.load(cos_ptr + t64 * stride_cs + lo[None, :], mask=lom, other=0.0).to(tl.float32)
     sin = tl.load(sin_ptr + t64 * stride_cs + lo[None, :], mask=lom, other=0.0).to(tl.float32)
-    out_row = t64 * (H * D) + h * D
+    HP: tl.constexpr = H // PEERS
+    out_row = ((h // HP) * T + t64) * (HP * D) + (h % HP) * D  # peer-major [PEERS, T, HP, D]
     tail = (d >= 2 * RO_HALF)[None, :] & m2
 
     for which in tl.static_range(2):
@@ -72,7 +73,7 @@ def _qk_norm_rope_kernel(
 
 
 def _launch(q_src, k_src, v_src, stride_q, stride_kv, T, inv_perm, modality, q_norm, k_norm, cos, sin, heads,
-            head_dim, do_q, do_kv, out_q, out_k, out_v):
+            head_dim, do_q, do_kv, out_q, out_k, out_v, peers=1):
     ro_half = cos.shape[-1]
     assert 2 * ro_half <= head_dim, "RoPE wider than the head"
     assert q_norm.weight_bias == k_norm.weight_bias and q_norm.eps == k_norm.eps
@@ -88,7 +89,7 @@ def _launch(q_src, k_src, v_src, stride_q, stride_kv, T, inv_perm, modality, q_n
         q_src, k_src, v_src, inv_perm, modality, wq, wk, cos, sin, out_q, out_k, out_v,
         T, stride_q, stride_kv, cos.stride(0), float(q_norm.eps), float(q_norm.weight_bias),
         H=heads, D=head_dim, RO_HALF=ro_half, HALF_P2=triton.next_power_of_2(ro_half), BLOCK_T=BLOCK_T,
-        DO_Q=do_q, DO_KV=do_kv, num_warps=4,
+        DO_Q=do_q, DO_KV=do_kv, PEERS=peers, num_warps=4,
     )
 
 
@@ -104,48 +105,59 @@ def qk_norm_rope(qkv, inv_perm, modality, q_norm, k_norm, cos, sin, heads, head_
     return out
 
 
-def kv_norm_rope(kv, inv_perm, modality, q_norm, k_norm, cos, sin, heads, head_dim):
-    """kv [T, 2*H*D] (permuted order) -> k (normed, RoPE'd), v [T, H, D] bf16, natural order."""
+def kv_norm_rope(kv, inv_perm, modality, q_norm, k_norm, cos, sin, heads, head_dim, peers=1):
+    """kv [T, 2*H*D] (permuted order) -> k (normed, RoPE'd), v bf16, natural token order, as
+    [peers, T, H/peers, D] (peers=1: [T, H, D]); peer-major is the Ulysses exchange's send layout."""
     T = kv.shape[0]
-    k = torch.empty(T, heads, head_dim, device=kv.device, dtype=torch.bfloat16)
+    shape = (T, heads, head_dim) if peers == 1 else (peers, T, heads // peers, head_dim)
+    k = torch.empty(shape, device=kv.device, dtype=torch.bfloat16)
     v = torch.empty_like(k)
     hd = heads * head_dim
     _launch(kv, kv, kv[:, hd:], kv.stride(0), kv.stride(0), T, inv_perm, modality, q_norm, k_norm, cos, sin, heads,
-            head_dim, False, True, k, k, v)
+            head_dim, False, True, k, k, v, peers)
     return k, v
 
 
-def q_norm_rope(q_in, inv_perm, modality, q_norm, k_norm, cos, sin, heads, head_dim):
-    """q_in [T, H*D] (permuted order) -> q (normed, RoPE'd) [T, H, D] bf16, natural order."""
+def q_norm_rope(q_in, inv_perm, modality, q_norm, k_norm, cos, sin, heads, head_dim, peers=1):
+    """q_in [T, H*D] (permuted order) -> q (normed, RoPE'd) bf16, natural token order, [T, H, D] or
+    peer-major [peers, T, H/peers, D]."""
     T = q_in.shape[0]
-    q = torch.empty(T, heads, head_dim, device=q_in.device, dtype=torch.bfloat16)
+    shape = (T, heads, head_dim) if peers == 1 else (peers, T, heads // peers, head_dim)
+    q = torch.empty(shape, device=q_in.device, dtype=torch.bfloat16)
     _launch(q_in, q_in, q_in, q_in.stride(0), q_in.stride(0), T, inv_perm, modality, q_norm, k_norm, cos, sin, heads,
-            head_dim, True, False, q, q, q)
+            head_dim, True, False, q, q, q, peers)
     return q
 
 
 @triton.jit
 def _gate_permute_kernel(o_ptr, g_ptr, perm_ptr, y_ptr, T, stride_g,
-                         H: tl.constexpr, D: tl.constexpr, BLOCK_T: tl.constexpr):
+                         H: tl.constexpr, D: tl.constexpr, BLOCK_T: tl.constexpr, PEERS: tl.constexpr):
     pid_t = tl.program_id(0)
     h = tl.program_id(1)
     p = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
     pm = p < T
     src = tl.load(perm_ptr + p, mask=pm, other=0).to(tl.int64)
     d = tl.arange(0, D)
-    o = tl.load(o_ptr + src[:, None] * (H * D) + h * D + d[None, :], mask=pm[:, None], other=0.0)
+    HP: tl.constexpr = H // PEERS
+    o_row = ((h // HP) * T + src) * (HP * D) + (h % HP) * D  # peer-major [PEERS, T, HP, D]
+    o = tl.load(o_ptr + o_row[:, None] + d[None, :], mask=pm[:, None], other=0.0)
     g = tl.load(g_ptr + p.to(tl.int64) * stride_g + h, mask=pm, other=0.0)
     s = tl.sigmoid(g.to(tl.float32)).to(g.dtype)
     y = o * s[:, None]
     tl.store(y_ptr + p[:, None].to(tl.int64) * (H * D) + h * D + d[None, :], y.to(tl.bfloat16), mask=pm[:, None])
 
 
-def gate_permute(out, g, perm):
-    """out [T, H, D] natural order; g [T, H] permuted order -> [T, H*D] bf16 permuted, gated."""
-    T, H, D = out.shape
+def gate_permute(out, g, perm, peers=1):
+    """out natural token order, [T, H, D] (peers=1) or the Ulysses outbox's peer-major
+    [peers, T, H/peers, D]; g [T, H] permuted order -> [T, H*D] bf16 permuted, gated."""
+    if peers == 1:
+        T, H, D = out.shape
+    else:
+        _, T, hp, D = out.shape
+        H = hp * peers
     out = out.contiguous()
     y = torch.empty(T, H * D, device=out.device, dtype=torch.bfloat16)
     BLOCK_T = 32
     _gate_permute_kernel[(triton.cdiv(T, BLOCK_T), H)](out, g, perm, y, T, g.stride(0), H=H, D=D, BLOCK_T=BLOCK_T,
-                                                         num_warps=4)
+                                                         PEERS=peers, num_warps=4)
     return y
