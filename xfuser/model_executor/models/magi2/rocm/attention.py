@@ -18,13 +18,23 @@ def _aiter():
     return aiter
 
 
-def correct_out_lse_with_sink(out: torch.Tensor, lse: torch.Tensor, sink: Optional[torch.Tensor]):
-    """out [T, H, D], lse [H, T] fp32, sink [S, H]."""
-    if sink is None:
-        return out, lse
+@torch.compile(dynamic=True)
+def _sink_fold(out: torch.Tensor, lse: torch.Tensor, sink: torch.Tensor) -> torch.Tensor:
+    # One fused kernel (Inductor) instead of ~6 eager ops: logsumexp of the sink logits, sigmoid,
+    # scale in fp32, cast back.
     lse_sink = torch.logsumexp(sink.float(), dim=0)  # [H]
     w = torch.sigmoid(lse - lse_sink[:, None])  # [H, T]
-    out = (out.float() * w.transpose(0, 1).unsqueeze(-1)).to(out.dtype)
+    return (out.float() * w.transpose(0, 1).unsqueeze(-1)).to(out.dtype)
+
+
+def correct_out_lse_with_sink(out: torch.Tensor, lse: torch.Tensor, sink: Optional[torch.Tensor], need_lse: bool = False):
+    """out [T, H, D], lse [H, T] fp32, sink [S, H]. The corrected lse is only computed when asked for."""
+    if sink is None:
+        return out, lse
+    out = _sink_fold(out, lse, sink)
+    if not need_lse:
+        return out, None
+    lse_sink = torch.logsumexp(sink.float(), dim=0)
     return out, torch.logaddexp(lse, lse_sink[:, None])
 
 
@@ -157,7 +167,8 @@ class FA3VarlenFuncWithSink:
         if sink is None:
             return out, lse
         assert sink_layout == "sh", sink_layout
-        return correct_out_lse_with_sink(out, lse, sink)
+        # MAGI-2 discards the corrected lse (out, _ = ...); skip computing it.
+        return correct_out_lse_with_sink(out, lse, sink, need_lse=False)
 
 
 def fa3_varlen_func_with_sink(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softcap=0.0,

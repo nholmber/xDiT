@@ -155,12 +155,35 @@ def _torch_grouped_linear(
     gather_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     ordered_input = _maybe_gather(input, gather_ids)
+    if bias is None and ordered_input.dim() == 2:
+        # Each modality's GEMM writes its rows of the output directly: no torch.cat pass.
+        out = ordered_input.new_empty((ordered_input.shape[0], weight.size(1)))
+        start = 0
+        for i, n in enumerate(m_splits):
+            if n:
+                torch.mm(ordered_input[start : start + n], weight[i].t(), out=out[start : start + n])
+            start += n
+        return out
     chunks = list(torch.split(ordered_input, m_splits, dim=0))
     outputs = [
         F.linear(chunk, weight[i], None if bias is None else bias[i])
         for i, chunk in enumerate(chunks)
     ]
     return torch.cat(outputs, dim=0) if outputs else ordered_input.new_empty((0, weight.size(1)))
+
+
+def _linear_accumulate(lin, x: torch.Tensor, out: torch.Tensor, modality_dispatcher=None) -> torch.Tensor:
+    """out += lin(x) with the add fused into the GEMM (addmm_, beta=1); lin has no bias."""
+    assert lin.bias is None
+    weight = lin.weight.view(lin.num_experts, lin.out_features, lin.in_features)
+    if lin.num_experts == 1:
+        return out.addmm_(x, weight[0].t())
+    start = 0
+    for i, n in enumerate(modality_dispatcher.group_size_cpu):
+        if n:
+            out[start : start + n].addmm_(x[start : start + n], weight[i].t())
+        start += n
+    return out
 
 
 
@@ -2918,22 +2941,18 @@ class MultiHeadMoELayer(nn.Module):
         return fc1, fc2
 
     def _shared_expert_fc1_act(self, norm_output, modality_dispatcher):
-        x1 = self.shared_expert_fc1(norm_output)
-        x2 = self.modality_specific_shared_expert_fc1(norm_output, modality_dispatcher=modality_dispatcher)
-        x = self.activation_func(torch.concat([x1, x2], dim=-1))
-        return x.split(
-            [
-                self.config.shared_expert_intermediate_sizes,
-                self.config.modality_specific_expert_intermediate_sizes,
-            ],
-            dim=-1,
+        # swiglu7 pairs interleaved (gate, up) columns and both halves have even width, so the
+        # activation of the concatenation is the concatenation of the activations: no concat/split.
+        x1 = self.activation_func(self.shared_expert_fc1(norm_output))
+        x2 = self.activation_func(
+            self.modality_specific_shared_expert_fc1(norm_output, modality_dispatcher=modality_dispatcher)
         )
+        return x1, x2
 
     def _shared_expert_fc2(self, hidden, modality_dispatcher):
         x1, x2 = hidden
-        return self.shared_expert_fc2(x1) + self.modality_specific_shared_expert_fc2(
-            x2.contiguous(), modality_dispatcher=modality_dispatcher
-        )
+        out = self.shared_expert_fc2(x1)
+        return _linear_accumulate(self.modality_specific_shared_expert_fc2, x2, out, modality_dispatcher)
 
     def _shared_expert_forward(
         self, norm_output: torch.Tensor, modality_dispatcher: ModalityDispatcher
@@ -2984,8 +3003,7 @@ class MultiHeadMoELayer(nn.Module):
             )
             if moe.ep_pad_heads > 0:
                 out = out[:, : moe.num_heads, :]
-            moe_out = self.merge_linear(out.reshape(-1, moe.num_heads * moe.d_head))
-            return moe_out + shared
+            return _linear_accumulate(self.merge_linear, out.reshape(-1, moe.num_heads * moe.d_head), shared)
         moe_out = self.moe_mlp(moe_input)
         moe_out = self.merge_linear(moe_out)
         return moe_out + self._shared_expert_forward(norm_output, modality_dispatcher)
