@@ -50,6 +50,22 @@ def flydsl_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_ind
     return out.view(S, H, D)
 
 
+def flydsl2_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+    """The hill-climbed fused FlyDSL kernel (rocm/flydsl_mhmoe_v2.py) on the same weight layout."""
+    from .flydsl_mhmoe_v2 import moe as fused_v2
+
+    prepare(moe)
+    S, H, D = x_heads.shape
+    K = topk_indices.shape[-1]
+    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
+    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
+    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    out = torch.empty(S * H, D, device=x_heads.device, dtype=x_heads.dtype)
+    fused_v2(x_heads.reshape(S * H, D).contiguous(), (moe._aiter_w1, moe._aiter_w2), topk_w, topk_ids, out,
+             swiglu_limit=SWIGLU_LIMIT)
+    return out.view(S, H, D)
+
+
 def aiter_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
     """x_heads [S, H, D]; topk_probs / topk_indices [H, S, K] (per-head expert ids). Returns [S, H, D]."""
     from aiter import ActivationType, QuantType

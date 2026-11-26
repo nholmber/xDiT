@@ -2881,7 +2881,9 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
-            if _rocm_moe.backend() == "flydsl":
+            if _rocm_moe.backend() == "flydsl2":
+                out = _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
+            elif _rocm_moe.backend() == "flydsl":
                 out = _rocm_moe.flydsl_mh_moe(self, x_heads, topk_probs, topk_indices)
             elif _rocm_moe.backend() == "aiter":
                 out = _rocm_moe.aiter_mh_moe(self, x_heads, topk_probs, topk_indices)
@@ -2903,6 +2905,8 @@ class CoreMultiHeadMoE(nn.Module):
         if not self.has_real_moe_heads:
             return torch.zeros_like(x_heads)
         topk_probs, topk_indices = self._route(x_heads)
+        if _rocm_moe.backend() == "flydsl2":
+            return _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
         if _rocm_moe.backend() == "flydsl":
             return _rocm_moe.flydsl_mh_moe(self, x_heads, topk_probs, topk_indices)
         if _rocm_moe.backend() == "aiter":

@@ -231,7 +231,7 @@ class xFuserMagi2PreviewModel(xFuserModel):
         if rocm_vae.enabled():
             self._enable_parallel_vae()
 
-        if rocm_moe.backend() in ("aiter", "flydsl"):
+        if rocm_moe.backend() in ("aiter", "flydsl", "flydsl2"):
             from xfuser.model_executor.models.magi2.model.magi2_preview import CoreMultiHeadMoE
 
             # Convert the expert weights to AITER's layout now rather than inside the first step.
