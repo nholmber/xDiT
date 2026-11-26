@@ -2845,6 +2845,16 @@ class CoreMultiHeadMoE(nn.Module):
             topk_indices=topk_indices,
             num_experts=self.num_experts,
         )
+        fw, fa = _rocm_mxfp6.moe_formats()
+        if fw and not getattr(self, "_fake_mx_w", False):
+            # Quality experiment: expert weights through an MX format, blocks of 32 along each GEMM's K
+            # (d_head for gate/up [E, d_head, I], I for down [E, I, d_head]).
+            with torch.no_grad():
+                for w in (self.W_gate, self.W_up, self.W_down):
+                    w.data = _rocm_mxfp6.fake_mx(w.data.transpose(1, 2), fw).transpose(1, 2).contiguous()
+            self._fake_mx_w = True
+        if fa:
+            x_heads = _rocm_mxfp6.fake_mx(x_heads, fa)  # H is rounded inside the kernel (MAGI2_FAKE_MOE_A)
         return _mh_moe_fwd(
             x=x_heads,
             gather_ids=gather_ids,
