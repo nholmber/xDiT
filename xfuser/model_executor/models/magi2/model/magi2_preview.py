@@ -43,6 +43,7 @@ from xfuser.model_executor.models.magi2.rocm import sdma as _rocm_sdma
 from xfuser.model_executor.models.magi2.rocm import mhc as _rocm_mhc
 from xfuser.model_executor.models.magi2.rocm import qk_rope as _rocm_qk
 from xfuser.model_executor.models.magi2.rocm import fp8_linear as _rocm_fp8
+from xfuser.model_executor.models.magi2.rocm import mxfp6_fake as _rocm_mxfp6
 from xfuser.model_executor.models.magi2.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
@@ -2486,6 +2487,13 @@ class Attention(nn.Module):
             kv_fn, q_fn, psm.get_parallel_group("cp"), attend_rows
         )
         out = _rocm_qk.gate_permute(out, held["g"].view(T, H), md.permute_mapping, peers=out_peers)
+        if _rocm_mxfp6.enabled():
+            # Quality experiment: what an A6W6 (MXFP6) linear_proj consumer GEMM would compute.
+            if not getattr(self.linear_proj, "_fake_mxfp6", False):
+                with torch.no_grad():
+                    self.linear_proj.weight.data = _rocm_mxfp6.fake_mxfp6(self.linear_proj.weight.data)
+                self.linear_proj._fake_mxfp6 = True
+            out = _rocm_mxfp6.fake_mxfp6(out)
         return self.linear_proj(out, modality_dispatcher=md)
 
     def forward(
@@ -2738,6 +2746,26 @@ class CoreMultiHeadMoE(nn.Module):
         gate = self.gate.view(num_heads, self.num_experts, self.d_head).float()
         router_logits = torch.einsum("shd,hed->hse", x_heads.float(), gate)
         expert_bias = self.router.expert_bias.view(num_heads, self.num_experts)
+        if (
+            os.environ.get("MAGI2_ROUTER", "") == "aiter"
+            and self.config.score_func == "sigmoid"
+            and self.config.route_norm
+        ):
+            # AITER's DeepSeek-V3 router (sigmoid scores, selection on score + bias, renormalized,
+            # scaled): same experts and weights as compute_topk_probs_and_indices (to 3e-7), one
+            # kernel per head instead of ~10 eager ops.
+            import aiter
+
+            router_logits = router_logits.contiguous()
+            S = router_logits.shape[1]
+            topk_probs = torch.empty(num_heads, S, self.topk, device=x_heads.device, dtype=torch.float32)
+            topk_indices = torch.empty(num_heads, S, self.topk, device=x_heads.device, dtype=torch.int32)
+            for h in range(num_heads):
+                aiter.biased_grouped_topk(
+                    router_logits[h], expert_bias[h].contiguous(), topk_probs[h], topk_indices[h], 1, 1, True,
+                    float(self.config.route_scale),
+                )
+            return topk_probs, topk_indices
         topk_probs, topk_indices = _mh_moe_compute_topk(
             router_logits=router_logits,
             top_k=self.topk,
