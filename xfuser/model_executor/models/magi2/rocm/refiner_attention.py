@@ -123,8 +123,10 @@ class FlexPlan:
         for s, e in self.full_q:
             n = e - s
             cu_q = torch.tensor([0, n], dtype=torch.int32, device=q.device)
-            cu_k = torch.tensor([0, N], dtype=torch.int32, device=q.device)
-            o, l = fa(q[s:e], k, v, cu_q, cu_k, n, N, softmax_scale=scale, causal=False, return_lse=True)
+            Nk = self.total
+            cu_k = torch.tensor([0, Nk], dtype=torch.int32, device=q.device)
+            o, l = fa(q[s:e], k[:Nk], v[:Nk], cu_q, cu_k, n, Nk, softmax_scale=scale, causal=False,
+                      return_lse=True)
             out[s:e] = o
             lse[s:e] = l.transpose(0, 1).float()
         return out, lse
@@ -194,7 +196,11 @@ class PagedPlan:
                 kv_last_page_lens=self.last, out=out[: self.rows])
             lse[: self.rows] = l.transpose(0, 1)[: self.rows]
         for s, e in self.full_q:
-            out[s:e], lse[s:e] = _split_k_attention(q[s:e], k[:N], v[:N], scale)
+            out[s:e], lse[s:e] = _split_k_attention(q[s:e], k[: self.total], v[: self.total], scale)
+        covered = max([self.rows] + [e for _, e in self.full_q])
+        if covered < N:
+            out[covered:] = 0
+            lse[covered:] = 0
         return out, lse
 
 
@@ -225,16 +231,18 @@ def flex_attention(q, k, v, q_ranges, k_ranges):
     key = (tuple(q_ranges.shape), tuple(k_ranges.shape), q.shape[0], *sig)
     plan = _plans.get(key)
     if plan is None:
+        # Rows past the last key (CP padding) are dummies: neither keys nor queries of real tokens.
+        total = int(kr[:, 1].max().item())
         if len(_plans) > 8:
             _plans.clear()
         plan = None
         if os.environ.get("MAGI2_REFINER_ATTN", "paged") == "paged":
             try:
-                plan = PagedPlan(q_ranges, k_ranges, q.shape[0], q.device)
+                plan = PagedPlan(q_ranges, k_ranges, total, q.device)
             except ValueError as ex:
                 print(f"[magi2 refiner attn] paged plan not applicable ({ex}); gathering", flush=True)
         if plan is None:
-            plan = FlexPlan(q_ranges, k_ranges, q.shape[0], q.device)
+            plan = FlexPlan(q_ranges, k_ranges, total, q.device)
         _plans[key] = plan
     return plan(q, k, v)
 

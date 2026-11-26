@@ -1701,9 +1701,12 @@ class Attention(torch.nn.Module):
         """
         # Project input to query, query_xattn, key, value for self-attention
 
-        hidden_states = self.pre_norm(
-            hidden_states, modality_dispatcher=modality_dispatcher
-        ).to(torch.bfloat16)
+        if getattr(self, "_normed_input", False):
+            self._normed_input = False  # the caller ran pre_norm (fused with the residual add)
+        else:
+            hidden_states = self.pre_norm(
+                hidden_states, modality_dispatcher=modality_dispatcher
+            ).to(torch.bfloat16)
         if _rocm_fused() and self.config.use_local_attn and self.config.enable_attn_gating:
             return self._forward_rocm_fused(hidden_states, rope, permute_mapping, inv_permute_mapping,
                                             local_attn_handler, modality_dispatcher, cp_split_sizes)
@@ -1780,7 +1783,8 @@ class Attention(torch.nn.Module):
         H, Hk, D = cfg.num_heads_q, cfg.num_heads_kv, cfg.head_dim
         for norm in (self.q_norm, self.k_norm):
             norm.weight_bias = 1.0  # MultiModalityRMSNorm multiplies by (weight + 1)
-        qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
+        a6 = _rocm_a6w6() and self.linear_qkv.num_experts == 1
+        qkv = _a6w6_linear(self.linear_qkv, x) if a6 else self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
         g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
         sin_emb, cos_emb = rope.tensor_split(2, -1)
         modality = modality_dispatcher.modality_mapping
@@ -1808,6 +1812,8 @@ class Attention(torch.nn.Module):
             )
         T = x.shape[0]
         out = _rocm_qk.gate_permute(out.view(T, H, D), g.view(T, H), permute_mapping)
+        if a6:
+            return _a6w6_linear(self.linear_proj, out)
         return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
 
 
@@ -1888,12 +1894,22 @@ class MLP(torch.nn.Module):
             - output: (num_tokens, hidden_size)
         """
 
-        x = self.pre_norm(x, modality_dispatcher=modality_dispatcher).to(torch.bfloat16)
+        if getattr(self, "_normed_input", False):
+            self._normed_input = False
+        else:
+            x = self.pre_norm(x, modality_dispatcher=modality_dispatcher).to(torch.bfloat16)
 
         if _rocm_fused() and self.activation_func is swiglu7:
             # bf16 GEMM output straight into one FlyDSL swiglu7 pass (no FP32 copy, no ~14 kernels).
             from xfuser.model_executor.models.magi2.rocm import flydsl_swiglu as _rocm_swiglu
 
+            if _rocm_a6w6() and self.up_gate_proj.num_experts == 1:
+                # Up rows padded to 256: the zero pairs give swiglu7 zeros, which meet the down
+                # projection's zero K padding (128), so no slicing anywhere.
+                n_up = -(-self.up_gate_proj.out_features // 256) * 256
+                h = _a6w6_linear(self.up_gate_proj, x, n_pad=n_up)
+                h = _rocm_swiglu.swiglu7(h)
+                return _a6w6_linear(self.down_proj, h, k_pad=n_up // 2).to(torch.float32)
             x = self.up_gate_proj(x, modality_dispatcher=modality_dispatcher)
             x = _rocm_swiglu.swiglu7(x.contiguous())
             return self.down_proj(x, modality_dispatcher=modality_dispatcher).to(torch.float32)
@@ -2018,6 +2034,29 @@ def _rocm_fused() -> bool:
     return torch.version.hip is not None and os.environ.get("MAGI2_REFINER_FUSED", "0") == "1"
 
 
+def _rocm_a6w6() -> bool:
+    """MAGI2_REFINER_A6W6=1 (with MAGI2_REFINER_FUSED=1): the shared-weight layers' QKV, output, up and
+    down projections in MXFP6 on the FlyDSL A6W6 GEMM (rocm/a6w6_linear.py)."""
+    return _rocm_fused() and os.environ.get("MAGI2_REFINER_A6W6", "0") == "1"
+
+
+def _a6w6_linear(lin, x, n_pad: int = 0, k_pad: int = 0):
+    """lin(x) on the A6W6 GEMM; weights zero-padded to n_pad rows / k_pad columns (x must already have
+    k_pad columns), output [M, n_pad or N]. None when lin is per-modality or has a bias."""
+    if lin.num_experts != 1 or lin.bias is not None:
+        return None
+    a6 = getattr(lin, "_a6w6", None)
+    if a6 is None:
+        from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _rocm_a6w6_mod
+
+        w = lin.weight.detach()
+        N, K = w.shape
+        if n_pad > N or k_pad > K:
+            w = torch.nn.functional.pad(w, (0, max(k_pad - K, 0), 0, max(n_pad - N, 0)))
+        a6 = lin._a6w6 = _rocm_a6w6_mod.A6W6Linear(w.contiguous())
+    return a6(x)
+
+
 def _refiner_compile(fn):
     if torch.version.hip is not None and os.environ.get("MAGI2_REFINER_COMPILE", "0") != "1":
         return fn
@@ -2099,6 +2138,24 @@ class TransformerLayer(torch.nn.Module):
             - hidden_states: (num_tokens, hidden_size)
             - rope: (num_tokens, embed_dim)
         """
+        if (_rocm_fused() and not self.post_norm and hidden_states.dtype == torch.float32
+                and self.attention.pre_norm.num_modality == 1 and self.mlp.pre_norm.num_modality == 1
+                and self.attention.config.use_local_attn and self.attention.config.enable_attn_gating):
+            # FlyDSL residual add + RMSNorm (rocm/flydsl_add_rmsnorm.py): the FP32 residual and the
+            # next GEMM's BF16 input in one pass, for both norms of the layer.
+            from xfuser.model_executor.models.magi2.rocm import flydsl_add_rmsnorm as _rocm_arn
+
+            hidden_states = hidden_states.contiguous()
+            _, y = _rocm_arn.add_rmsnorm(hidden_states, None, self.attention.pre_norm.weight,
+                                         self.attention.pre_norm.eps, out_res=hidden_states)
+            self.attention._normed_input = True
+            attn_out = self.attention(y, rope, permute_mapping, inv_permute_mapping, varlen_handler,
+                                      local_attn_handler, modality_dispatcher, cp_split_sizes)
+            hidden_states, y = _rocm_arn.add_rmsnorm(hidden_states, attn_out.contiguous(), self.mlp.pre_norm.weight,
+                                                     self.mlp.pre_norm.eps, out_res=torch.empty_like(hidden_states))
+            self.mlp._normed_input = True
+            return hidden_states + self.mlp(y, modality_dispatcher)
+
         # Apply Attention
         attn_out = self.attention(
             hidden_states,
@@ -2300,6 +2357,16 @@ class Transformer(torch.nn.Module):
             x(torch.Tensor): Processed input features
 
         """
+        real_tokens = x.shape[0]
+        cp = psm.get_world_size("cp")
+        if _rocm_fused() and cp > 1 and real_tokens % cp:
+            # Dummy text tokens at the end up to a multiple of the CP size, so every rank holds the same
+            # rows (the SDMA Ulysses exchange's condition). They are in no attention range (neither
+            # queries nor keys of any real token) and are dropped before returning.
+            pad = cp - real_tokens % cp
+            x = torch.cat([x, x.new_zeros(pad, *x.shape[1:])])
+            coords_mapping = torch.cat([coords_mapping, coords_mapping.new_zeros(pad, *coords_mapping.shape[1:])])
+            modality_mapping = torch.cat([modality_mapping, modality_mapping.new_full((pad,), int(Modality.TEXT))])
         x = ulysses_scheduler().dispatch(x)
         coords_mapping = ulysses_scheduler().dispatch(coords_mapping)
         modality_mapping = ulysses_scheduler().dispatch(modality_mapping)
@@ -2339,4 +2406,4 @@ class Transformer(torch.nn.Module):
 
         x_out = ulysses_scheduler().undispatch(x_out)
 
-        return x_out
+        return x_out[:real_tokens]
