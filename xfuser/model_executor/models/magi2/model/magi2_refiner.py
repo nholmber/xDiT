@@ -32,7 +32,11 @@ from typing import (
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
-from flash_attn.layers.rotary import apply_rotary_emb
+try:
+    from flash_attn.layers.rotary import apply_rotary_emb
+except ImportError:  # ROCm image without flash-attn: the torch implementation below
+    apply_rotary_emb = None
+from xfuser.model_executor.models.magi2.rocm import refiner_attention as _rocm_refiner_attn
 from xfuser.model_executor.models.magi2.rocm.compile import magi_compile
 from xfuser.model_executor.models.magi2.rocm.compile import magi_register_custom_op
 from xfuser.model_executor.models.magi2.rocm.compile import CompileConfig
@@ -1186,6 +1190,8 @@ def flash_attn_func(
         from flash_attn_interface import flash_attn_func as fa3_flash_attn_func
 
         return fa3_flash_attn_func(query, key, value)
+    elif torch.version.hip is not None:
+        return _rocm_refiner_attn.flash_attn_func(query, key, value)
     else:
         from flash_attn.flash_attn_interface import (
             flash_attn_func as fa2_flash_attn_func,
@@ -1321,6 +1327,8 @@ def flex_flash_attn_func(
             query, key, value, q_ranges, k_ranges, attn_type_map, **kwargs
         )
         return output, meta.lse
+    if torch.version.hip is not None:
+        return _rocm_refiner_attn.flex_attention(query, key, value, q_ranges, k_ranges)
     return _custom_flex_flash_attn_func(query, key, value, q_ranges, k_ranges)
 
 
@@ -1500,7 +1508,7 @@ def flash_attn_with_cp(
         k = k.unsqueeze(0)
         v = v.unsqueeze(0)
 
-    self_attn_out = torch.ops.magi2.flash_attn_func(q, k, v).squeeze(0)
+    self_attn_out = flash_attn_func(q, k, v).squeeze(0)
 
     if psm.get_world_size("cp") > 1:
         self_attn_out = scatter_seqlen_gather_head(
@@ -1556,7 +1564,7 @@ def flex_flash_attn_with_cp(
             [q, k, v], cp_split_sizes, psm.get_parallel_group("cp")
         )
 
-    out, _ = torch.ops.magi2.flex_flash_attn_func(
+    out, _ = flex_flash_attn_func(
         q,
         k,
         v,
@@ -1696,6 +1704,9 @@ class Attention(torch.nn.Module):
         hidden_states = self.pre_norm(
             hidden_states, modality_dispatcher=modality_dispatcher
         ).to(torch.bfloat16)
+        if _rocm_fused() and self.config.use_local_attn and self.config.enable_attn_gating:
+            return self._forward_rocm_fused(hidden_states, rope, permute_mapping, inv_permute_mapping,
+                                            local_attn_handler, modality_dispatcher, cp_split_sizes)
         qkv: torch.Tensor = self.linear_qkv(
             hidden_states, modality_dispatcher=modality_dispatcher
         ).to(torch.float32)
@@ -1723,8 +1734,9 @@ class Attention(torch.nn.Module):
         v = ModalityDispatcher.inv_permute(v, inv_permute_mapping).unsqueeze(0)
 
         sin_emb, cos_emb = rope.tensor_split(2, -1)
-        q = apply_rotary_emb(q, cos_emb, sin_emb)
-        k = apply_rotary_emb(k, cos_emb, sin_emb)
+        rotary = apply_rotary_emb if apply_rotary_emb is not None else apply_rotary_emb_torch
+        q = rotary(q, cos_emb, sin_emb)
+        k = rotary(k, cos_emb, sin_emb)
 
         if self.config.use_local_attn:
             auto_range_merge = bool(
@@ -1756,6 +1768,47 @@ class Attention(torch.nn.Module):
         out = self.linear_proj(self_attn_out, modality_dispatcher=modality_dispatcher)
 
         return out
+
+    def _forward_rocm_fused(self, x, rope, permute_mapping, inv_permute_mapping, local_attn_handler,
+                            modality_dispatcher, cp_split_sizes):
+        """forward with the preview's fused ROCm prologue/epilogue (rocm/qk_rope.py): QKV in bf16, one
+        kernel for q/k RMSNorm + RoPE + un-permute (Q and K/V separately: GQA), one for the gate and
+        permute after attention. Same math; norms and RoPE in FP32 registers, rounded once."""
+        from xfuser.model_executor.models.magi2.rocm import qk_rope as _rocm_qk
+
+        cfg = self.config
+        H, Hk, D = cfg.num_heads_q, cfg.num_heads_kv, cfg.head_dim
+        for norm in (self.q_norm, self.k_norm):
+            norm.weight_bias = 1.0  # MultiModalityRMSNorm multiplies by (weight + 1)
+        qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
+        g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
+        sin_emb, cos_emb = rope.tensor_split(2, -1)
+        modality = modality_dispatcher.modality_mapping
+        q = _rocm_qk.q_norm_rope(qkv[:, : H * D], inv_permute_mapping, modality, self.q_norm, self.k_norm,
+                                 cos_emb, sin_emb, H, D)
+        k, v = _rocm_qk.kv_norm_rope(qkv[:, H * D :], inv_permute_mapping, modality, self.q_norm, self.k_norm,
+                                     cos_emb, sin_emb, Hk, D)
+        from xfuser.model_executor.models.magi2.rocm import sdma as _rocm_sdma
+
+        if (_rocm_sdma.ulysses_enabled() and psm.get_world_size("cp") > 1
+                and len(set(int(c) for c in cp_split_sizes)) == 1):
+            # Ulysses over the SDMA engines (xDiT's transport), GQA: H/P query and Hk/P K/V heads each.
+            def attend_rows(qq, kk, vv, offset, heads):
+                return _rocm_refiner_attn.flex_attention(qq, kk, vv, local_attn_handler.q_ranges,
+                                                         local_attn_handler.k_ranges)[0]
+
+            out = _rocm_sdma.attention(q, k, v, psm.get_parallel_group("cp"), attend_rows)
+        else:
+            auto_range_merge = bool(getattr(local_attn_handler, "auto_range_merge", False))
+            sparse_load = bool(getattr(local_attn_handler, "sparse_load", False))
+            out = flex_flash_attn_with_cp(
+                q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0),
+                local_attn_handler.q_ranges, local_attn_handler.k_ranges, local_attn_handler.attn_type_map,
+                local_attn_handler.max_seqlen_q, auto_range_merge, sparse_load, cp_split_sizes,
+            )
+        T = x.shape[0]
+        out = _rocm_qk.gate_permute(out.view(T, H, D), g.view(T, H), permute_mapping)
+        return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
 
 
 @dataclass
@@ -1836,6 +1889,14 @@ class MLP(torch.nn.Module):
         """
 
         x = self.pre_norm(x, modality_dispatcher=modality_dispatcher).to(torch.bfloat16)
+
+        if _rocm_fused() and self.activation_func is swiglu7:
+            # bf16 GEMM output straight into one FlyDSL swiglu7 pass (no FP32 copy, no ~14 kernels).
+            from xfuser.model_executor.models.magi2.rocm import flydsl_swiglu as _rocm_swiglu
+
+            x = self.up_gate_proj(x, modality_dispatcher=modality_dispatcher)
+            x = _rocm_swiglu.swiglu7(x.contiguous())
+            return self.down_proj(x, modality_dispatcher=modality_dispatcher).to(torch.float32)
 
         # Project input to up-projection and gate
         x = self.up_gate_proj(x, modality_dispatcher=modality_dispatcher).to(
@@ -1950,6 +2011,17 @@ class Adapter(torch.nn.Module):
         )
 
         return output_x, rope
+
+
+def _rocm_fused() -> bool:
+    """MAGI2_REFINER_FUSED=1: the refiner's ROCm fused kernels (glue the reference runs as torch ops)."""
+    return torch.version.hip is not None and os.environ.get("MAGI2_REFINER_FUSED", "0") == "1"
+
+
+def _refiner_compile(fn):
+    if torch.version.hip is not None and os.environ.get("MAGI2_REFINER_COMPILE", "0") != "1":
+        return fn
+    return torch.compile(dynamic=True, fullgraph=False)(fn)
 
 
 class TransformerLayer(torch.nn.Module):
@@ -2207,7 +2279,9 @@ class Transformer(torch.nn.Module):
 
         self.post_adapter: PostAdapter = PostAdapter(self.config)
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    # Upstream wraps this in torch.compile(dynamic=True); on ROCm Dynamo fails on the empty audio
+    # mask (fake-tensor shape error), so it runs eager unless MAGI2_REFINER_COMPILE=1.
+    @_refiner_compile
     def forward(
         self,
         x: torch.Tensor,

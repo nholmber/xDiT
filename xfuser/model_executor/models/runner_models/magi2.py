@@ -38,7 +38,17 @@ _OFFLOAD_DEFAULTS = {
     "MAGI2_TEXT_ENC_OFFLOAD_MODE": "gpu",
     "MAGI2_PREVIEW_OFFLOAD_MODE": "gpu",
     "MAGI2_VAE_OFFLOAD_MODE": "gpu",
+    "MAGI2_REFINER_OFFLOAD_MODE": "gpu",
 }
+
+
+def _refiner_size() -> Optional[tuple]:
+    """MAGI2_REFINER=1 runs the refiner stage after the preview: (width, height) of the refined video,
+    MAGI2_REFINER_SIZE=WxH (default 1920x1088, the reference's 1080p tier)."""
+    if os.environ.get("MAGI2_REFINER", "0") != "1":
+        return None
+    w, h = os.environ.get("MAGI2_REFINER_SIZE", "1920x1088").lower().split("x")
+    return int(w), int(h)
 
 
 class _Magi2Pipe:
@@ -93,7 +103,8 @@ class xFuserMagi2PreviewModel(xFuserModel):
             os.environ["MAGI2_CKPT_ROOT"] = snapshot_download(self.settings.model_name)
         for key, value in _OFFLOAD_DEFAULTS.items():
             os.environ.setdefault(key, value)
-        cfg = load_config(os.path.join(_MAGI2_DIR, "configs", "magi2_preview.json"))
+        name = "magi2_refiner.json" if _refiner_size() else "magi2_preview.json"
+        cfg = load_config(os.path.join(_MAGI2_DIR, "configs", name))
         world = dist.get_world_size()
         cp = self.config.ulysses_degree or 1
         if cp != world:
@@ -164,7 +175,8 @@ class xFuserMagi2PreviewModel(xFuserModel):
 
             setattr(obj, name, timed)
 
-        for name in ("get_text_embedding", "_encode_images", "decode_video", "decode_audio", "post_process"):
+        for name in ("get_text_embedding", "_encode_images", "decode_video", "decode_audio", "post_process",
+                     "evaluate_magi2_refiner_with_latent"):
             wrap(engine, name)
         wrap(engine.sampler, "sample")
 
@@ -242,6 +254,11 @@ class xFuserMagi2PreviewModel(xFuserModel):
             if not hasattr(self, "_phase_times"):
                 self._install_phase_timers(engine)
             self._phase_times.clear()
+        size = _refiner_size()
+        refiner = {}
+        if size:
+            steps = int(os.environ.get("MAGI2_REFINER_STEPS", self._magi2_cfg.evaluation_config.magi2_refiner_num_inference_steps))
+            refiner = dict(refiner_width=size[0], refiner_height=size[1], magi2_refiner_num_inference_steps=steps)
         video_np, audio_np = engine.evaluate(
             prompt=prompt,
             image=image,
@@ -249,12 +266,14 @@ class xFuserMagi2PreviewModel(xFuserModel):
             preview_width=input_args["width"],
             preview_height=input_args["height"],
             br_num_inference_steps=input_args["num_inference_steps"],
+            **refiner,
         )
         if os.environ.get("MAGI2_TIMING", "0") == "1":
             times = " ".join(f"{k}={v:.2f}s" for k, v in self._phase_times.items())
             print(f"[magi2 timing] rank {dist.get_rank()}: {times}", flush=True)
         self._audio = (audio_np, engine.audio_vae.sample_rate) if audio_np is not None else None
-        self._video_fps = float(self._magi2_cfg.evaluation_config.fps)
+        # The refiner doubles the latent frames (2T - 1), so the clip plays at twice the frame rate.
+        self._video_fps = float(self._magi2_cfg.evaluation_config.fps) * (2 if size else 1)
         if video_np is None:  # only the first context-parallel rank decodes
             return DiffusionOutput(pipe_args=input_args)
         return DiffusionOutput(videos=[video_np], pipe_args=input_args)
