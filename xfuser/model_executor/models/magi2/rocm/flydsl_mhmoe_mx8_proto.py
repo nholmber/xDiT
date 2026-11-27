@@ -35,7 +35,7 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_lo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, buf_copy_load, ptr_buf_tensor
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 
-from xfuser.model_executor.models.magi2.rocm.flydsl_mhmoe_v2 import _atomic_bf16_epilog_batched, _swiglu4s
+from xfuser.model_executor.models.magi2.rocm.flydsl_mhmoe_v2_r2 import _atomic_bf16_epilog_batched, _swiglu4s
 
 FP8_MAX = 448.0
 
