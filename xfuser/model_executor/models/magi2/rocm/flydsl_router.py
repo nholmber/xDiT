@@ -35,11 +35,10 @@ from flydsl.expr.typing import Vector as Vec
 R = 32  # rows (tokens) per workgroup
 RG = 64  # rows per workgroup (RG // R top-K passes over one GEMM)
 PF = 1  # K slices of operands in flight
-GROUP = 8  # top-K rows per wave processed in lockstep
+GROUP = 8  # top-K rows per wave processed in lockstep (the output packing needs 8)
 LOG2E = 1.4426950408889634
 
 
-@functools.cache
 def _dpp(v, ctrl):
     """Full-row DPP move (every lane reached): undef old + bound_ctrl, so LLVM fuses it into the consumer."""
     dt = v.dtype
@@ -60,12 +59,35 @@ def _dpp_keep(v, ctrl, rmask):
     return dt(rocdl.update_dpp(dt.ir_type, ident.ir_value(), v.ir_value(), ctrl, rmask, 0xF, False))
 
 
+def _fmax(a, b):
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import arith
+    return fx.Float32(arith.maxnumf(a.ir_value(), b.ir_value(), fastmath=ir.Attribute.parse("#arith.fastmath<nnan>")))
+
+
+def _fmin(a, b):
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import arith
+    return fx.Float32(arith.minnumf(a.ir_value(), b.ir_value(), fastmath=ir.Attribute.parse("#arith.fastmath<nnan>")))
+
+
+def _dpp_keepf(v, ctrl, rmask):
+    """DPP move with a partial row mask (fp32): rows not written read -inf, the identity of max."""
+    old = fx.Float32(float("-inf"))
+    return fx.Float32(rocdl.update_dpp(T.f32, old.ir_value(), v.ir_value(), ctrl, rmask, 0xF, False))
+
+
+def _I1():
+    from flydsl._mlir import ir
+    return ir.IntegerType.get_signless(1)
+
+
 @functools.cache
 def compile_router(*, H, E, D, K):
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr
     from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
-    assert E == 256 and D % 32 == 0 and K <= 64
+    assert E == 256 and D % 32 == 0 and K <= 8 and GROUP == 8 and R // 4 == GROUP
     XB, SB = 0, R * E * 4
     lds_bytes = XB + 2 * SB
 
@@ -97,6 +119,22 @@ def compile_router(*, H, E, D, K):
         NT = 4
         l16 = lane % fx.Int32(16)
         kg = lane // fx.Int32(16)
+        grow = []
+        for nt in range_constexpr(NT):
+            e_n = wave * fx.Int32(64) + fx.Int32(nt * 16) + l16
+            grow.append((h * fx.Int32(E) + e_n) * fx.Int32(D // 4) + kg * fx.Int32(2))
+
+        def issue_g(dc):
+            gg = []
+            for nt in range_constexpr(NT):
+                g0 = buf_copy_load(gb, grow[nt] + fx.Int32(dc * 8), fx.Float32, 4)
+                g1 = buf_copy_load(gb, grow[nt] + fx.Int32(dc * 8 + 1), fx.Float32, 4)
+                gg.append((g0, g1))
+            return gg
+
+        # first K slice of the gate in flight before the X staging waits: its latency overlaps X's
+        gg0 = issue_g(0)
+        rocdl.sched_barrier(0)
         # ---- stage X [RG, D] bf16 once per WG into LDS (aliases the score buffers; dead before scores are
         # written). Row r, 16-byte chunk c lives at chunk c ^ (r & 15) of row r (bank-conflict-free A reads).
         CPR = D // 8  # 16-byte chunks per row
@@ -115,11 +153,8 @@ def compile_router(*, H, E, D, K):
         for mt in range_constexpr(MT):
             xr = fx.Int32(mt * 16) + l16
             xrow.append((xr * fx.Int32(CPR), xr & fx.Int32(15)))
-        grow = []
-        for nt in range_constexpr(NT):
-            e_n = wave * fx.Int32(64) + fx.Int32(nt * 16) + l16
-            grow.append((h * fx.Int32(E) + e_n) * fx.Int32(D // 4) + kg * fx.Int32(2))
-        bes = [fx.Float32(bb[h * fx.Int32(E) + wave * fx.Int32(64) + fx.Int32(nt * 16) + l16]) for nt in range(NT)]
+        # bias of the 4 experts 4*lane .. 4*lane+3 this lane holds in top-K (added there, not stored in LDS)
+        bls = [fx.Float32(bb[h * fx.Int32(E) + lane * fx.Int32(4) + fx.Int32(j)]) for j in range(4)]
         MASK = fx.Int32(-65536)
         acc = [[Vec.filled(4, 0.0, fx.Float32) for _ in range(NT)] for _ in range(MT)]
         ND = D // 32
@@ -129,12 +164,7 @@ def compile_router(*, H, E, D, K):
             for mt in range_constexpr(MT):
                 xo = (xrow[mt][0] + ((kg + fx.Int32(dc * 4)) ^ xrow[mt][1])) * fx.Int32(4)
                 av.append(Vec.from_elements([fx.Float32(lf[xo + fx.Int32(j)]) for j in range(4)], fx.Float32).bitcast(fx.BFloat16))
-            gg = []
-            for nt in range_constexpr(NT):
-                g0 = buf_copy_load(gb, grow[nt] + fx.Int32(dc * 8), fx.Float32, 4)
-                g1 = buf_copy_load(gb, grow[nt] + fx.Int32(dc * 8 + 1), fx.Float32, 4)
-                gg.append((g0, g1))
-            return av, gg
+            return av, (gg0 if dc == 0 else issue_g(dc))
 
         inflight = [issue(dc) for dc in range(min(PF, ND))]
         rocdl.sched_barrier(0)
@@ -145,11 +175,27 @@ def compile_router(*, H, E, D, K):
             for nt in range_constexpr(NT):
                 g0, g1 = gg[nt]
                 g8 = g0.shuffle(g1, [0, 1, 2, 3, 4, 5, 6, 7])
-                hi = (g8.bitcast(fx.Int32) & MASK).bitcast(fx.Float32)
-                r1 = g8 - hi
-                mid = (r1.bitcast(fx.Int32) & MASK).bitcast(fx.Float32)
-                lo = r1 - mid
-                parts = [lo.to(fx.BFloat16), mid.to(fx.BFloat16), hi.to(fx.BFloat16)]
+                gi8 = g8.bitcast(fx.Int32)
+                gi, r1i, loi = [], [], []
+                for j in range_constexpr(8):
+                    # scalar (VOP2) f32 split: packed f32 stalls beside in-flight MFMAs
+                    gij = fx.Int32(gi8[j])
+                    hij = (gij & MASK).bitcast(fx.Float32)
+                    r1j = fx.Float32(g8[j]) - hij
+                    r1ij = r1j.bitcast(fx.Int32)
+                    midj = (r1ij & MASK).bitcast(fx.Float32)
+                    loj = r1j - midj
+                    gi.append(gij)
+                    r1i.append(r1ij)
+                    loi.append(loj.bitcast(fx.Int32))
+
+                def pk(vi):
+                    # each part is exactly bf16-representable: pack the high halves (truncation is exact)
+                    return Vec.from_elements(
+                        [fx.Int32(rocdl.perm_b32(vi[2 * i + 1], vi[2 * i], fx.Int32(0x07060302)))
+                         for i in range(4)], fx.Int32).bitcast(fx.BFloat16)
+
+                parts = [pk(loi), pk(r1i), pk(gi)]
                 for mt in range_constexpr(MT):
                     c = acc[mt][nt]
                     for p in parts:
@@ -160,15 +206,13 @@ def compile_router(*, H, E, D, K):
             gpu.barrier()
             for nt in range_constexpr(NT):
                 e_n = wave * fx.Int32(64) + fx.Int32(nt * 16) + l16
-                be = bes[nt]
                 for mm in range_constexpr(R // 16):
                     mt = half * (R // 16) + mm
                     c = acc[mt][nt]
                     for v in range_constexpr(4):
                         r = fx.Int32(mm * 16 + v) + kg * fx.Int32(4)
-                        sc = fx.Float32(rocdl.rcp(T.f32, fx.Float32(1.0) + fx.math.exp2(fx.Float32(c[v]) * fx.Float32(-LOG2E))))
+                        sc = fx.Float32(rocdl.rcp(T.f32, fx.Float32(1.0) + fx.Float32(rocdl.exp2(T.f32, (fx.Float32(c[v]) * fx.Float32(-LOG2E)).ir_value()))))
                         lf[fx.Int32(XB // 4) + r * fx.Int32(E) + e_n] = sc
-                        lf[fx.Int32((XB + SB) // 4) + r * fx.Int32(E) + e_n] = sc + be
             gpu.barrier()
 
             # ---- top-K per row: wave w takes rows 8w .. 8w+7, all 8 in lockstep; lane l holds experts 4l .. 4l+3.
@@ -181,20 +225,31 @@ def compile_router(*, H, E, D, K):
                 rs = [wave * fx.Int32(R // 4) + fx.Int32(g0 * G + q) for q in range(G)]
                 # lane l holds experts 4l .. 4l+3, so among equal scores the lower lane has the lower expert
                 his, es = [], []
+                epk = lane * fx.Int32(0x04040404) + fx.Int32(0x03020100)
                 for q in range_constexpr(G):
-                    hs, ee = [], []
+                    hs = []
                     for j in range_constexpr(4):
-                        v = fx.Float32(lf[fx.Int32((XB + SB) // 4) + rs[q] * fx.Int32(E) + lane * fx.Int32(4) + fx.Int32(j)])
-                        hs.append(_okey(v))
-                        ee.append(lane * fx.Int32(4) + fx.Int32(j))
-                    # odd-even transposition sort, strict compare: stable, so equal scores keep the lower expert first
-                    for a, b in ((0, 1), (2, 3), (1, 2), (0, 1), (2, 3), (1, 2)):
-                        t = hs[b] > hs[a]
-                        hs[a], hs[b] = t.select(hs[b], hs[a]), t.select(hs[a], hs[b])
-                        ee[a], ee[b] = t.select(ee[b], ee[a]), t.select(ee[a], ee[b])
+                        v = fx.Float32(lf[fx.Int32(XB // 4) + rs[q] * fx.Int32(E) + lane * fx.Int32(4) + fx.Int32(j)]) + bls[j]
+                        hs.append(v)  # fp32 compare: score + bias is never NaN or -0.0
+                    # the 4 expert indices packed one per byte (position p in byte p), permuted along with the keys
+                    pk = epk
+                    # 5-comparator network (0,1)(2,3)(0,2)(1,3)(1,2); the last one also swaps a tie unless position 1
+                    # holds the first pair's second and position 2 the second pair's first (ties -> lower expert first)
+                    ts = []
+                    for si in range_constexpr(5):
+                        a, b = ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2))[si]
+                        swp = (0x03020001, 0x02030100, 0x03000102, 0x01020300, 0x03010200)[si]
+                        if si < 4:
+                            t = hs[b] > hs[a]
+                        else:
+                            t = (hs[b] > hs[a]) | ((hs[b] == hs[a]) & (ts[2] | ts[3]))
+                        ts.append(t)
+                        hs[a], hs[b] = _fmax(hs[a], hs[b]), _fmin(hs[a], hs[b])
+                        sel = t.select(fx.Int32(swp), fx.Int32(0x03020100))
+                        pk = fx.Int32(rocdl.perm_b32(pk.ir_value(), pk.ir_value(), sel.ir_value()))
                     his.append(hs)
-                    es.append(ee)
-                IMIN = fx.Int32(-(2 ** 31))
+                    es.append(pk)
+                IMIN = fx.Float32(float("-inf"))
                 sel_e = [[] for _ in range(G)]
                 for k in range_constexpr(K):
                     # wave max of the head's score bits: row butterfly in DPP, row_bcast15/31, read lane 63
@@ -203,45 +258,51 @@ def compile_router(*, H, E, D, K):
                         ctrl = (0xB1, 0x4E, 0x141, 0x128)[ci]
                         for q in range_constexpr(G):
                             o = _dpp(ms[q], ctrl)
-                            ms[q] = (o > ms[q]).select(o, ms[q])
+                            ms[q] = _fmax(o, ms[q])
                     for ci in range_constexpr(2):
                         ctrl, rmask = ((0x142, 0xA), (0x143, 0xC))[ci]
                         for q in range_constexpr(G):
-                            o = _dpp_keep(ms[q], ctrl, rmask)
-                            ms[q] = (o > ms[q]).select(o, ms[q])
+                            o = _dpp_keepf(ms[q], ctrl, rmask)
+                            ms[q] = _fmax(o, ms[q])
                     for q in range_constexpr(G):
-                        m = fx.Int32(rocdl.readlane(T.i32, ms[q].ir_value(), fx.Int32(63).ir_value()))
+                        m = fx.Float32(rocdl.readlane(T.f32, ms[q].ir_value(), fx.Int32(63).ir_value()))
                         # lowest lane whose head has that score holds the lowest such expert
                         bal = fx.Int64(rocdl.ballot(T.i64, (his[q][0] == m).ir_value()))
-                        wl = fx.Int32(fx.Int64(_llvm.intr_cttz(bal.ir_value(), True)))
-                        ew = fx.Int32(rocdl.readlane(T.i32, es[q][0].ir_value(), wl.ir_value()))
+                        wl64 = fx.Int64(_llvm.intr_cttz(bal.ir_value(), True))
+                        wl = fx.Int32(wl64)
+                        ew = fx.Int32(rocdl.readlane(T.i32, es[q].ir_value(), wl.ir_value()))  # head in the low byte
                         if k + 1 < K:
-                            win = lane == wl
+                            # lowest set bit of the ballot as a lane mask (scalar), no VALU compare
+                            low = fx.Int64(1) << wl64
+                            win = fx.Boolean(_llvm.call_intrinsic(_I1(), "llvm.amdgcn.inverse.ballot.i64",
+                                                                  [low.ir_value()], [], []))
                             h_, e_ = his[q], es[q]
                             his[q] = [win.select(h_[1], h_[0]), win.select(h_[2], h_[1]), win.select(h_[3], h_[2]),
                                       win.select(IMIN, h_[3])]
-                            es[q] = [win.select(e_[1], e_[0]), win.select(e_[2], e_[1]), win.select(e_[3], e_[2]),
-                                     e_[3]]
+                            es[q] = win.select(e_ >> fx.Int32(8), e_)
                         sel_e[q].append(ew)
+                # all G=8 rows' outputs in one register: lane 8q+k holds row q's k-th expert (k < K <= 8)
+                comb = fx.Int32(0)
                 for q in range_constexpr(G):
-                    r = rs[q]
-                    se = sel_e[q]
-                    ss = [fx.Float32(lf[fx.Int32(XB // 4) + r * fx.Int32(E) + se[k]]) for k in range(K)]
-                    tot = ss[0]
-                    for k in range_constexpr(1, K):
-                        tot = tot + ss[k]
-                    inv = scale / (tot + fx.Float32(1e-12))
-                    srow = s0h + r
-                    ok = srow < S
-                    m = (srow * fx.Int32(H) + h) * fx.Int32(K)
-                    mine_e = se[0]
-                    mine_s = ss[0]
-                    for k in range_constexpr(1, K):
-                        mine_e = (lane == fx.Int32(k)).select(se[k], mine_e)
-                        mine_s = (lane == fx.Int32(k)).select(ss[k], mine_s)
-                    dst = (ok & (lane < fx.Int32(K))).select(m + lane, fx.Int32(0x3FFFFFFF))
-                    ib[dst] = mine_e + h * fx.Int32(E)
-                    wb[dst] = mine_s * inv
+                    for k in range_constexpr(K):
+                        comb = fx.Int32(_llvm.call_intrinsic(T.i32, "llvm.amdgcn.writelane",
+                                                             [sel_e[q][k].ir_value(), fx.Int32(q * 8 + k).ir_value(),
+                                                              comb.ir_value()], [], []))
+                comb = comb & fx.Int32(255)
+                qL = lane >> fx.Int32(3)
+                kL = lane & fx.Int32(7)
+                rL = wave * fx.Int32(R // 4) + fx.Int32(g0 * G) + qL
+                mine_s = fx.Float32(lf[fx.Int32(XB // 4) + rL * fx.Int32(E) + comb])
+                # each row's sum of its K scores: butterfly inside each 8-lane group
+                z = (kL < fx.Int32(K)).select(mine_s, fx.Float32(0.0))
+                for ci in range_constexpr(3):
+                    z = z + _dpp(z, (0xB1, 0x4E, 0x141)[ci])
+                inv = scale * fx.Float32(rocdl.rcp(T.f32, z + fx.Float32(1e-12)))
+                srowL = s0h + rL
+                ok = (srowL < S) & (kL < fx.Int32(K))
+                dst = ok.select((srowL * fx.Int32(H) + h) * fx.Int32(K) + kL, fx.Int32(0x3FFFFFFF))
+                ib[dst] = comb + h * fx.Int32(E)
+                wb[dst] = mine_s * inv
 
     @flyc.jit
     def launch(x: fx.Int64, gate: fx.Int64, bias: fx.Int64, ids: fx.Int64, w: fx.Int64, S: fx.Int32,
@@ -249,6 +310,7 @@ def compile_router(*, H, E, D, K):
         kernel(x, gate, bias, ids, w, S, scale).launch(grid=((S + RG - 1) // RG, H, 1), block=(256, 1, 1),
                                                        stream=stream)
 
+    launch.compile_hints["llvm_options"] = {"slp-threshold": 100000}
     return launch
 
 
