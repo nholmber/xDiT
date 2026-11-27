@@ -2803,6 +2803,20 @@ class CoreMultiHeadMoE(nn.Module):
 
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_heads = x_heads.size(1)
+        if (
+            os.environ.get("MAGI2_ROUTER", "") == "fused"
+            and _rocm_moe.backend() in ("flydsl_mx8", "flydsl2")
+            and self.config.score_func == "sigmoid"
+            and self.config.route_norm
+        ):
+            # One FlyDSL launch (rocm/flydsl_router.py): fp32-accurate logits, sigmoid, top-k on score + bias,
+            # renorm x route_scale, written flat ([S*H, K] weights / flattened head*expert ids) as the FlyDSL MoE
+            # kernels take them.
+            from xfuser.model_executor.models.magi2.rocm import flydsl_router as _rocm_router
+
+            ids, w = _rocm_router.route(x_heads, self.gate, self.router.expert_bias.view(num_heads, self.num_experts),
+                                        self.topk, float(self.config.route_scale))
+            return w, ids
         gate = self.gate.view(num_heads, self.num_experts, self.d_head).float()
         router_logits = torch.einsum("shd,hed->hse", x_heads.float(), gate)
         expert_bias = self.router.expert_bias.view(num_heads, self.num_experts)

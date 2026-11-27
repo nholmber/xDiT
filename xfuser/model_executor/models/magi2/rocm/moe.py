@@ -50,16 +50,26 @@ def flydsl_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_ind
     return out.view(S, H, D)
 
 
+def _flat_routes(moe, x_heads, topk_probs, topk_indices):
+    """(topk_ids int32 [S*H, K] flattened head*expert ids, topk_w fp32 [S*H, K]); already flat when the fused
+    router (MAGI2_ROUTER=fused) produced them."""
+    if topk_indices.dim() == 2:
+        return topk_indices, topk_probs
+    S, H, _ = x_heads.shape
+    K = topk_indices.shape[-1]
+    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
+    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
+    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    return topk_ids, topk_w
+
+
 def flydsl2_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
     """The hill-climbed fused FlyDSL kernel (rocm/flydsl_mhmoe_v2.py) on the same weight layout."""
     from .flydsl_mhmoe_v2 import moe as fused_v2
 
     prepare(moe)
     S, H, D = x_heads.shape
-    K = topk_indices.shape[-1]
-    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
-    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
-    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    topk_ids, topk_w = _flat_routes(moe, x_heads, topk_probs, topk_indices)
     out = torch.empty(S * H, D, device=x_heads.device, dtype=x_heads.dtype)
     fused_v2(x_heads.reshape(S * H, D).contiguous(), (moe._aiter_w1, moe._aiter_w2), topk_w, topk_ids, out,
              swiglu_limit=SWIGLU_LIMIT)
@@ -74,10 +84,7 @@ def flydsl_mx8_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk
         with torch.no_grad():
             moe._mx8 = mx8.prepare(moe.W_gate, moe.W_up, moe.W_down)
     S, H, D = x_heads.shape
-    K = topk_indices.shape[-1]
-    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
-    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
-    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
+    topk_ids, topk_w = _flat_routes(moe, x_heads, topk_probs, topk_indices)
     out = torch.empty(S * H, D, device=x_heads.device, dtype=x_heads.dtype)
     mx8.moe(x_heads.reshape(S * H, D).contiguous(), moe._mx8, topk_w, topk_ids, out, swiglu_limit=SWIGLU_LIMIT)
     return out.view(S, H, D)
