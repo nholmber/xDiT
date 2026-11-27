@@ -94,13 +94,29 @@ def _attn_format():
     return recipes[_FORMAT]
 
 
+_CU_PAIRS = {}
+
+
+def _cu_pair(n: int, device) -> torch.Tensor:
+    """[0, n] int32 on device, made once per (n, device): building it from a Python list every call is a
+    pageable host-to-device copy that drains the stream (~20 per forward)."""
+    key = (n, device)
+    t = _CU_PAIRS.get(key)
+    if t is None:
+        t = _CU_PAIRS[key] = torch.tensor([0, n], device=device, dtype=torch.int32)
+    return t
+
+
 def _varlen_v4(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale):
     """Varlen attention with AITER MHA v4: long segments batched as [B, S_max, H, D] with per-batch
     key lengths (BF16 Q/K carry them), short ones through v3. Returns packed out [T, H, D], lse [H, T]."""
     from aiter.ops.mha_v4 import AttentionFormat, mha_v4
 
-    assert torch.equal(cu_seqlens_q, cu_seqlens_k), "MAGI-2 self-attention has q and k segments alike"
-    bounds = cu_seqlens_q.tolist()
+    from xfuser.model_executor.models.magi2.rocm.hostcache import host_list
+
+    bounds = host_list(cu_seqlens_q)  # host copy, once per forward (no per-layer sync)
+    assert cu_seqlens_k is cu_seqlens_q or bounds == host_list(cu_seqlens_k), \
+        "MAGI-2 self-attention has q and k segments alike"
     lens = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
     T, H, D = q.shape
     out = torch.empty_like(q)
@@ -137,7 +153,7 @@ def _varlen_v4(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale):
             lse[:, bounds[i] : bounds[i + 1]] = l[j, :, : lens[i]]
     for i in short:
         a, b = bounds[i], bounds[i + 1]
-        cu = torch.tensor([0, b - a], device=q.device, dtype=torch.int32)
+        cu = _cu_pair(b - a, q.device)
         o, l = _aiter().flash_attn_varlen_func(q[a:b], k[a:b], v[a:b], cu, cu, b - a, b - a,
                                                softmax_scale=softmax_scale, return_lse=True)
         out[a:b] = o

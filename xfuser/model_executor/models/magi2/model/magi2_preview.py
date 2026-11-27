@@ -45,6 +45,7 @@ from xfuser.model_executor.models.magi2.rocm import qk_rope as _rocm_qk
 from xfuser.model_executor.models.magi2.rocm import fp8_linear as _rocm_fp8
 from xfuser.model_executor.models.magi2.rocm import mxfp6_fake as _rocm_mxfp6
 from xfuser.model_executor.models.magi2.rocm import attn_return as _rocm_ret
+from xfuser.model_executor.models.magi2.rocm.hostcache import host_list as _host_list, max_diff as _max_diff
 from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _rocm_a6w6
 from xfuser.model_executor.models.magi2.rocm import flydsl_gate_quant as _rocm_gq
 from xfuser.model_executor.models.magi2.rocm import proj_consumer as _rocm_pc
@@ -145,12 +146,13 @@ def _m_splits_from(
     cu_seqlens: Optional[torch.Tensor], m_splits: Optional[list[int] | torch.Tensor]
 ) -> list[int]:
     if isinstance(m_splits, torch.Tensor):
-        return [int(v) for v in m_splits.detach().cpu().tolist()]
+        return [int(v) for v in _host_list(m_splits)]
     if m_splits is not None:
         return [int(v) for v in m_splits]
     if cu_seqlens is None:
         raise ValueError("m_splits or cu_seqlens is required for grouped linear")
-    return [int(v) for v in torch.diff(cu_seqlens).detach().cpu().tolist()]
+    v = _host_list(cu_seqlens)
+    return [int(b - a) for a, b in zip(v[:-1], v[1:])]
 
 
 def _torch_grouped_linear(
@@ -693,7 +695,7 @@ class CustomGroupedLinear(GroupedLinearBase):
             m_splits = modality_dispatcher.group_size_cpu
             cu_seqlens = modality_dispatcher.cu_group_sizes
         elif isinstance(modality_dispatcher, torch.Tensor):
-            m_splits = modality_dispatcher.tolist()
+            m_splits = _host_list(modality_dispatcher)
             cu_seqlens = None
         elif isinstance(modality_dispatcher, list):
             m_splits = modality_dispatcher
@@ -2330,8 +2332,8 @@ def magi2_fa3_with_sink_cp(
     values flow dynamically through the FX graph.
     """
     if cu_seqlens_q is not None:
-        max_seqlen_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()
-        max_seqlen_k = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).max().item()
+        max_seqlen_q = _max_diff(cu_seqlens_q)
+        max_seqlen_k = _max_diff(cu_seqlens_k)
     else:
         max_seqlen_q = q.shape[0]
         max_seqlen_k = k.shape[0]
@@ -2343,7 +2345,7 @@ def magi2_fa3_with_sink_cp(
         cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
-        cp_split_sizes=cp_split_sizes.tolist(),
+        cp_split_sizes=_host_list(cp_split_sizes),
         attn_softcap=attn_softcap,
         attn_sinks=attn_sinks,
     )
@@ -2459,8 +2461,8 @@ class Attention(nn.Module):
         sinks = _attention_sinks_for_cp(self.sinks)
         held = {}
         cu_q, cu_k = varlen_handler.cu_seqlens_q, varlen_handler.cu_seqlens_k
-        max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
-        max_k = int((cu_k[1:] - cu_k[:-1]).max().item())
+        max_q = _max_diff(cu_q)
+        max_k = _max_diff(cu_k)
 
         peers = psm.get_world_size("cp")
 
@@ -2570,7 +2572,7 @@ class Attention(nn.Module):
             and _rocm_sdma.ulysses_enabled()
             and psm.get_world_size("cp") > 1
             and varlen_handler.cu_seqlens_q is not None
-            and len(set(cp_split_sizes.tolist())) == 1
+            and len(set(_host_list(cp_split_sizes) if isinstance(cp_split_sizes, torch.Tensor) else cp_split_sizes)) == 1
         ):
             return self._forward_early_kv(x, rope, varlen_handler, modality_dispatcher)
         g = self.linear_g(x, modality_dispatcher=modality_dispatcher)

@@ -283,6 +283,24 @@ class xFuserMagi2PreviewModel(xFuserModel):
         if size:
             steps = int(os.environ.get("MAGI2_REFINER_STEPS", self._magi2_cfg.evaluation_config.magi2_refiner_num_inference_steps))
             refiner = dict(refiner_width=size[0], refiner_height=size[1], magi2_refiner_num_inference_steps=steps)
+        sync_debug = os.environ.get("MAGI2_SYNC_DEBUG", "0") == "1" and dist.get_rank() == 0
+        if sync_debug:
+            # Count host-synchronizing CUDA calls by Python source line (rank 0, this run only).
+            import collections
+            import warnings
+
+            sync_sites = collections.Counter()
+            old_show = warnings.showwarning
+
+            def show(message, category, filename, lineno, file=None, line=None):
+                if "synchronizing" in str(message):
+                    sync_sites[f"{filename}:{lineno}"] += 1
+                else:
+                    old_show(message, category, filename, lineno, file, line)
+
+            warnings.showwarning = show
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
         video_np, audio_np = engine.evaluate(
             prompt=prompt,
             image=image,
@@ -292,6 +310,11 @@ class xFuserMagi2PreviewModel(xFuserModel):
             br_num_inference_steps=input_args["num_inference_steps"],
             **refiner,
         )
+        if sync_debug:
+            torch.cuda.set_sync_debug_mode(0)
+            warnings.showwarning = old_show
+            for site, n in sync_sites.most_common(30):
+                print(f"[magi2 sync] {n:6d}  {site}", flush=True)
         if os.environ.get("MAGI2_TIMING", "0") == "1":
             times = " ".join(f"{k}={v:.2f}s" for k, v in self._phase_times.items())
             print(f"[magi2 timing] rank {dist.get_rank()}: {times}", flush=True)
