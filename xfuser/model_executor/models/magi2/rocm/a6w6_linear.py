@@ -84,3 +84,26 @@ class A6W6Linear:
 
         a, a_scale = aiter.quant_mxfp6_gemm(x)
         return self.gemm(a, a_scale, x.shape[0], out)
+
+
+def gemms_enabled() -> bool:
+    """MAGI2_A6W6_GEMMS=1: the shared-weight layers' other bf16 GEMMs (K/V and Q projections, MoE split and
+    merge, shared experts) on the A6W6 GEMM too (quality: 100-step MXFP6 fake-quant of all of them is
+    visually the same as bf16)."""
+    return os.environ.get("MAGI2_A6W6_GEMMS", "0") == "1"
+
+
+def quant(x: torch.Tensor):
+    """(A codes, A scales) of x [M, K] for A6W6Linear.gemm: quantize once, share across GEMMs."""
+    import aiter
+
+    return aiter.quant_mxfp6_gemm(x.contiguous())
+
+
+def cached(owner, attr: str, w: torch.Tensor) -> "A6W6Linear":
+    """The A6W6Linear of weight w [N, K], built once and kept on owner."""
+    a6 = owner.__dict__.get(attr)
+    if a6 is None:
+        a6 = A6W6Linear(w.contiguous())
+        owner.__dict__[attr] = a6
+    return a6

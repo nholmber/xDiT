@@ -195,6 +195,32 @@ def _linear_accumulate(lin, x: torch.Tensor, out: torch.Tensor, modality_dispatc
 
 
 
+def _a6w6_grouped(lin, x, modality_dispatcher, xa=None, accumulate=None):
+    """lin(x) on the A6W6 GEMM (MAGI2_A6W6_GEMMS); for a per-modality linear, one GEMM per modality's row
+    group (rows are in modality order) with that modality's weight. xa: x already quantized (single-expert
+    case only). accumulate: add into this [M, N] tensor instead of returning a new one."""
+    w = lin.weight.view(lin.num_experts, lin.out_features, lin.in_features)
+    M = x.shape[0]
+    if lin.num_experts == 1:
+        a6 = _rocm_a6w6.cached(lin, "_a6w6", w[0])
+        y = a6.gemm(*xa, M) if xa is not None else a6(x.contiguous())
+        if accumulate is None:
+            return y
+        accumulate += y
+        return accumulate
+    out = accumulate if accumulate is not None else x.new_empty(M, lin.out_features)
+    start = 0
+    for i, n in enumerate(modality_dispatcher.group_size_cpu):
+        if n:
+            y = _rocm_a6w6.cached(lin, f"_a6w6_{i}", w[i])(x[start : start + n].contiguous())
+            if accumulate is None:
+                out[start : start + n] = y
+            else:
+                out[start : start + n] += y
+        start += n
+    return out
+
+
 class GroupedLinearBase(nn.Module):
     def __init__(
         self,
@@ -2455,6 +2481,7 @@ class Attention(nn.Module):
 
     def _forward_early_kv(self, x, rope, varlen_handler, md):
         """Attention with K/V projected and sent first; Q (and the gate) computed while they move."""
+        x = _rocm_mxfp6.fq(x)  # quality experiment (MAGI2_FAKE_MX_GEMM): no-op when unset
         T = x.size(0)
         H, D, hd = self.num_heads_q, self.head_dim, self.q_size
         sin_emb, cos_emb = rope.tensor_split(2, -1)
@@ -2466,13 +2493,20 @@ class Attention(nn.Module):
 
         peers = psm.get_world_size("cp")
 
+        a6g = _rocm_a6w6.gemms_enabled() and self.linear_qkv.num_experts == 1 and not torch.is_grad_enabled()
+        if a6g:
+            w_qkv = self.linear_qkv.weight.view(self.linear_qkv.out_features, self.linear_qkv.in_features)
+            xa = _rocm_a6w6.quant(x)  # one MXFP6 A for the K/V and Q GEMMs
+            a6_kv = _rocm_a6w6.cached(self.linear_qkv, "_a6w6_kv", w_qkv[hd : hd + 2 * self.kv_size])
+            a6_q = _rocm_a6w6.cached(self.linear_qkv, "_a6w6_q", w_qkv[:hd])
+
         def kv_fn():
-            kv = self._qkv_rows(x, md, hd, hd + 2 * self.kv_size)
+            kv = a6_kv.gemm(*xa, T) if a6g else self._qkv_rows(x, md, hd, hd + 2 * self.kv_size)
             return _rocm_qk.kv_norm_rope(kv, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
                                          cos_emb, sin_emb, H, D, peers=peers)
 
         def q_fn():
-            q_in = self._qkv_rows(x, md, 0, hd)
+            q_in = a6_q.gemm(*xa, T) if a6g else self._qkv_rows(x, md, 0, hd)
             held["g"] = self.linear_g(x, modality_dispatcher=md)
             return _rocm_qk.q_norm_rope(q_in, md.inv_permute_mapping, md.modality_mapping, self.q_norm, self.k_norm,
                                         cos_emb, sin_emb, H, D, peers=peers)
@@ -3070,6 +3104,7 @@ class MultiHeadMoELayer(nn.Module):
         comes back peer-major in the outbox and merge_linear reads it there as P accumulating GEMMs
         over its column blocks, into the shared experts' result (fc1 overlaps the dispatch, fc2 the
         return)."""
+        norm_output = _rocm_mxfp6.fq(norm_output)  # MAGI2_FAKE_MX_GEMM experiment; no-op when unset
         moe = self.moe_mlp
         P = moe.ep_size
         group = psm.get_parallel_group("ep")
@@ -3077,22 +3112,44 @@ class MultiHeadMoELayer(nn.Module):
         w_merge = self.merge_linear.weight.view(self.merge_linear.out_features, self.merge_linear.in_features)
         cols = w_split.shape[0] // P
         buf = norm_output.new_empty(P, norm_output.shape[0], cols)
-        for p in range(P):
-            torch.mm(norm_output, w_split[p * cols : (p + 1) * cols].t(), out=buf[p])
+        a6g = self._a6w6_gemms()
+        if a6g:
+            # One MXFP6 A of norm_output for the P split blocks and the shared experts' fc1.
+            self._na = _rocm_a6w6.quant(norm_output)
+            M = norm_output.shape[0]
+            for p in range(P):
+                _rocm_a6w6.cached(self, f"_a6w6_split{p}", w_split[p * cols : (p + 1) * cols]).gemm(
+                    *self._na, M, out=buf[p])
+        else:
+            for p in range(P):
+                torch.mm(norm_output, w_split[p * cols : (p + 1) * cols].t(), out=buf[p])
         _rocm_sdma.moe_send_peer_major(buf, group, moe.d_head)
         hidden = self._shared_expert_fc1_act(norm_output, modality_dispatcher)
         out, shared = _rocm_sdma.moe_finish_peer_major(
             group, moe._compute_local_heads, lambda: self._shared_expert_fc2(hidden, modality_dispatcher)
         )
         if out.dim() == 3:
+            if a6g:
+                for p in range(P):
+                    a6 = _rocm_a6w6.cached(self, f"_a6w6_merge{p}", w_merge[:, p * cols : (p + 1) * cols])
+                    shared += a6(out[p])
+                return shared
             for p in range(P):
-                shared.addmm_(out[p], w_merge[:, p * cols : (p + 1) * cols].t())
+                shared.addmm_(_rocm_mxfp6.fq(out[p]), w_merge[:, p * cols : (p + 1) * cols].t())
             return shared
-        return shared.addmm_(out, w_merge.t())
+        return shared.addmm_(_rocm_mxfp6.fq(out), w_merge.t())
 
     def _shared_expert_fc1_act(self, norm_output, modality_dispatcher):
         # swiglu7 pairs interleaved (gate, up) columns and both halves have even width, so the
         # activation of the concatenation is the concatenation of the activations: no concat/split.
+        na = self.__dict__.get("_na")
+        if na is not None:
+            M = norm_output.shape[0]
+            f1, f1m = self.shared_expert_fc1, self.modality_specific_shared_expert_fc1
+            x1 = self.activation_func(_rocm_a6w6.cached(f1, "_a6w6", f1.weight.view(f1.out_features, f1.in_features)).gemm(*na, M))
+            x2 = self.activation_func(_a6w6_grouped(f1m, norm_output, modality_dispatcher, na))
+            self._na = None
+            return x1, x2
         x1 = self.activation_func(self.shared_expert_fc1(norm_output))
         x2 = self.activation_func(
             self.modality_specific_shared_expert_fc1(norm_output, modality_dispatcher=modality_dispatcher)
@@ -3101,8 +3158,17 @@ class MultiHeadMoELayer(nn.Module):
 
     def _shared_expert_fc2(self, hidden, modality_dispatcher):
         x1, x2 = hidden
+        x1, x2 = _rocm_mxfp6.fq(x1), _rocm_mxfp6.fq(x2)
+        f2, f2m = self.shared_expert_fc2, self.modality_specific_shared_expert_fc2
+        if self._a6w6_gemms():
+            out = _rocm_a6w6.cached(f2, "_a6w6", f2.weight.view(f2.out_features, f2.in_features))(x1.contiguous())
+            return _a6w6_grouped(f2m, x2, modality_dispatcher, None, accumulate=out)
         out = self.shared_expert_fc2(x1)
         return _linear_accumulate(self.modality_specific_shared_expert_fc2, x2, out, modality_dispatcher)
+
+    def _a6w6_gemms(self) -> bool:
+        return (_rocm_a6w6.gemms_enabled() and self.split_linear.num_experts == 1
+                and self.shared_expert_fc1.num_experts == 1 and not torch.is_grad_enabled())
 
     def _shared_expert_forward(
         self, norm_output: torch.Tensor, modality_dispatcher: ModalityDispatcher

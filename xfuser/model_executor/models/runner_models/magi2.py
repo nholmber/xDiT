@@ -226,6 +226,11 @@ class xFuserMagi2PreviewModel(xFuserModel):
         from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
         from xfuser.model_executor.models.magi2.rocm import vae as rocm_vae
 
+        from xfuser.model_executor.models.magi2.rocm import mxfp6_fake
+
+        n = mxfp6_fake.fake_weights(self.pipe.model)
+        if n:
+            log(f"MAGI-2: {n} linear weights rounded through {mxfp6_fake.gemm_format()} (MAGI2_FAKE_MX_GEMM)")
         self._warm_text_encoder()
 
         if rocm_vae.enabled():
