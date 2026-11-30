@@ -36,6 +36,27 @@ def prepare(moe) -> None:
     torch.cuda.empty_cache()
 
 
+MX8_CHUNK = 64  # experts quantized at a time: bounds the fp32 temporaries of quant_mx8
+
+
+def prepare_mx8(moe) -> None:
+    """The MXFP8 kernel's weights (flydsl_mhmoe_mx8.prepare, expert-major, so built MX8_CHUNK experts at a time
+    and concatenated), then the bf16 parameters are released: the MXFP8 path does not read them again."""
+    if getattr(moe, "_mx8", None) is not None:
+        return
+    from . import flydsl_mhmoe_mx8 as mx8
+
+    E = moe.W_gate.shape[0]
+    with torch.no_grad():
+        parts = [mx8.prepare(moe.W_gate[e:e + MX8_CHUNK], moe.W_up[e:e + MX8_CHUNK], moe.W_down[e:e + MX8_CHUNK])
+                 for e in range(0, E, MX8_CHUNK)]
+        moe._mx8 = tuple(torch.cat([p[i] for p in parts]) for i in range(4))
+        del parts
+        for name in ("W_gate", "W_up", "W_down"):
+            w = getattr(moe, name)
+            w.data = torch.empty(0, dtype=w.dtype, device=w.device)
+    torch.cuda.empty_cache()
+
 
 def _flat_routes(moe, x_heads, topk_probs, topk_indices):
     """(topk_ids int32 [S*H, K] flattened head*expert ids, topk_w fp32 [S*H, K]); already flat when the fused
@@ -64,12 +85,10 @@ def flydsl2_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_in
 
 
 def flydsl_mx8_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
-    """The fused MXFP8 FlyDSL kernel (rocm/flydsl_mhmoe_mx8.py): weights quantized once at first use."""
+    """The fused MXFP8 FlyDSL kernel (rocm/flydsl_mhmoe_mx8.py) on prepare_mx8's weights (built at load)."""
     from . import flydsl_mhmoe_mx8 as mx8
 
-    if getattr(moe, "_mx8", None) is None:
-        with torch.no_grad():
-            moe._mx8 = mx8.prepare(moe.W_gate, moe.W_up, moe.W_down)
+    prepare_mx8(moe)
     S, H, D = x_heads.shape
     topk_ids, topk_w = _flat_routes(moe, x_heads, topk_probs, topk_indices)
     out = torch.empty(S * H, D, device=x_heads.device, dtype=x_heads.dtype)
