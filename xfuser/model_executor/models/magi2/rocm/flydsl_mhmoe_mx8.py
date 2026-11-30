@@ -1,23 +1,30 @@
 """MAGI-2 multi-head MoE in MXFP8, one fused FlyDSL kernel (MoE experts under --gemm_quantization fp6).
 
-Same structure as flydsl_mhmoe_v2.py (one workgroup per BM-row block of one flattened head*expert
-expert, rows in AITER moe_sorting order), on gfx950's scaled MFMA (v_mfma_scale_f32_16x16x128_f8f6f4):
+One workgroup (4 waves) per 64-row block of one flattened head*expert expert, rows in routing-sort order,
+on gfx950's scaled MFMA (v_mfma_scale_f32_16x16x128_f8f6f4):
 
-    X  [BM, D]  MXFP8 (fp8 E4M3 + one E8M0 scale per 32 values), quantized before the kernel, gathered to LDS
-    for each 128-wide chunk c of the expert dim (I = 1280):
+    X  [64, D]  bf16 rows gathered by token and quantized to MXFP8 in the kernel (fp8 E4M3 + one E8M0
+                scale per 32 values, quant_mx8's rule), into an XOR-swizzled LDS tile
+    for each 128-wide chunk c of the expert dim (I = 1280), the next chunk's W1 and scales prefetched:
         G, U = X @ W1[c]                 scaled MFMA, K = D = 256 in two 128-steps
         H    = swiglu7(G, U)             f32 registers
         H    -> MXFP8 in registers       per row and 32 columns: block amax over 16 lanes, E8M0 scale
                                           2^ceil(log2(amax / 448)) (as rocm/mxfp6_fake.fake_mx), fp8 to LDS
         Y   += H @ W2[c]                 scaled MFMA, K = 128
-    out[token] += routing_weight * Y     bf16 atomic scatter (the v2 epilogue)
+    out[token] += routing_weight * Y     bf16 atomic scatter
 
-Operand layout of the 16x16x128 fp8 MFMA (pinned in tests/test_mfma_scale_fp8.py): lane l, g = l // 16,
-holds row l % 16 and K bytes [16g, 16g+16) and [64+16g, 64+16g+16) of the 128-K step; its scale operand is
-the E8M0 of (row l % 16, K block g). Weights are row-major fp8 [E, N, K] with E8M0 scales [E, N, K/32]
-(no preshuffle yet), so a lane's B fragment is two 16 B global loads.
+Operand layout of the 16x16x128 fp8 MFMA: lane l, g = l // 16, holds row l % 16 and K bytes [16g, 16g+16)
+and [64+16g, 64+16g+16) of the 128-K step; its scale operand is the E8M0 of (row l % 16, K block g).
 
-Prototype for correctness and as the base of a hill climb: no load pipelining, plain LDS layouts.
+prepare() quantizes the expert weights once: fp8 preshuffled so a lane's B fragment is one contiguous 16 B
+load per half (preshuffle_q), E8M0 scales repacked to one dword(x2) per lane per chunk in MFMA opsel order
+(repack_w1s / repack_w2s). Blocks are remapped so each XCD takes a contiguous run of sorted blocks (one
+expert's blocks share an L2).
+
+The routing sort is this module's own (sort_routes): one co-resident launch (count, last-arriver scan,
+device-wide epoch wait, scatter) when the grid fits, else a count + scatter pair; AITER moe_sorting is the
+fallback for shapes outside both. Hill-climbed from the first prototype (1.51 ms per 57840x3 call on
+MI355X, against 2.09 ms for the bf16 flydsl_mhmoe_v2.py).
 """
 import functools
 

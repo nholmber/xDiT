@@ -14,11 +14,16 @@ which is exactly what rocm/flydsl_mhmoe_mx8.py / flydsl_mhmoe_v2.py (and AITER f
 flash_mh_moe/route.py::compute_topk_probs_and_indices(score_func="sigmoid", expert_bias, route_norm) times
 route_scale (and AITER biased_grouped_topk(..., 1, 1, True, route_scale)).
 
-Base design (correct, simple; the climb's starting point): one workgroup per R=32 rows (tokens) of one head,
-256 threads, thread t owns expert e = t (E = 256). X rows are staged in LDS as fp32; each thread streams its
-gate row in 32-wide K chunks and accumulates R logits with fp32 FMAs (x read as LDS broadcasts). Scores and
-biased scores go to LDS; then each wave selects top-K for 8 rows by K rounds of wave argmax (ties -> lower
-expert index, as torch.topk on equal values is not guaranteed anyway).
+One workgroup per 32 rows (tokens) of one head, 4 waves:
+  logits   bf16 MFMA 16x16x32, wave w owning experts 64w .. 64w+63. x is exact bf16 (the A operand straight
+           from global); each fp32 gate element is split exactly into bf16 hi + mid + lo B operands, so every
+           product is exact and accumulated in fp32 (the fp32 einsum up to summation order).
+  top-K    a wave per 8 rows in lockstep, lane l holding experts 4l .. 4l+3 (bias added in registers): each
+           lane sorts its 4 entries once (ties keep the lower expert), then K rounds of a wave max of the lane
+           heads (DPP row butterfly, row_bcast15/31) and a ballot whose lowest lane pops its head, so ties go
+           to the lower expert index (torch.topk does not define tie order).
+  weights  each row's K scores summed over 8 lanes, normalized and scaled; one store per row.
+Hill-climbed: 0.102 ms per MoE layer on MI355X against 0.45 ms for the einsum + per-head AITER top-K path.
 """
 import functools
 

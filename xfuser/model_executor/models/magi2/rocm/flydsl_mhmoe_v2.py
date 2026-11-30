@@ -1,19 +1,23 @@
 """MAGI-2 multi-head MoE as one fused FlyDSL kernel (bf16 experts, --gemm_quantization none).
 
-One workgroup per BM-row block of one (flattened head*expert) expert, the rows in AITER
-moe_sorting order:
-    X  [BM, D]   gathered once into LDS (D = 256, the MoE head dim)
-    for each 128-wide chunk c of the expert dim (I = 1280):
+One workgroup (4 waves) per 64-row block of one (flattened head*expert) expert, rows in expert-sorted order:
+    X  [64, D]   gathered once into LDS (D = 256, the MoE head dim)
+    for each 128-wide chunk c of the expert dim (I = 1280), as two 64-wide sub-chunks:
         G, U = X @ W1[c]            MFMA 16x16x32 bf16, gate/up accumulators in registers
         H    = swiglu7(G, U) -> bf16 written to LDS in the A-operand layout
-        Y   += H @ W2[c]            second MFMA, Y [BM, D] accumulated in registers
+        Y   += H @ W2[c]            second MFMA, Y [64, D] accumulated in registers
     out[token] += routing_weight * Y   (bf16 atomic scatter)
 so the [rows*topk, I] intermediate of a 2-stage MoE never reaches HBM.
 
-Built from AITER's a16wmix MoE pieces (aiter/ops/flydsl/kernels/moe_2stage_a16wmix): the A
-gather/LDS loader, the bf16 preshuffled-weight B loader, the bf16 MFMA helper, the gpt-oss
-swiglu activation and the atomic bf16 epilogue. Weights are the shuffle_weight(16,16) layouts
-rocm/moe.py prepares: w1 [E, 2I, D] (gate rows then up rows), w2 [E, D, I].
+Weight loads are software-pipelined in compute order (per sub-chunk the two 128-wide K halves of W1, then
+W2), each XCD takes a contiguous run of sorted blocks (one expert's blocks share an L2), and an expert's
+last block runs as a 32-row block when its second half is all padding.
+
+Built from AITER's a16wmix MoE pieces (aiter/ops/flydsl/kernels/moe_2stage_a16wmix): the A gather/LDS
+loader, the bf16 preshuffled-weight B loader, the bf16 MFMA helper, the gpt-oss swiglu activation and the
+atomic bf16 epilogue. Weights are the shuffle_weight(16,16) layouts rocm/moe.py prepares: w1 [E, 2I, D]
+(gate rows then up rows), w2 [E, D, I]. The expert sort is a few torch ops (_torch_sort). Hill-climbed:
+2.09 ms per 57840x3 call on MI355X (SandAI's Triton kernel: 4.17 ms).
 """
 import functools
 
