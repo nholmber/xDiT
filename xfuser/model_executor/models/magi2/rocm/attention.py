@@ -95,6 +95,8 @@ def _attn_format():
         "MXFP6": (F.MXFP6, fp8, {}),
         "F8F6": (fp8, F.MXFP6, {}),
         "F6F6": (F.MXFP6, F.MXFP6, {}),
+        "F6F4": (F.MXFP6, F.MXFP4, {}),
+        "MXFP4": (F.MXFP4, F.MXFP4, {}),
     }
     if fmt_name not in recipes:
         raise ValueError(f"attention format {fmt_name}: one of BF16, {', '.join(recipes)}")

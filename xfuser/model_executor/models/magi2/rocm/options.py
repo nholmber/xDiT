@@ -9,7 +9,8 @@ an xDiT CLI / config flag or is the best available kernel.
     --ulysses_sdma_overlap_qkv                       K/V sent before Q is projected (early K/V)
     --use_fp8_comms                                  attention output returned as FP8 (+ per token/head scale)
     --attention_backend AITER | AITER_BF16 | AITER_BF16FP8 | AITER_I8FP8 | AITER_MXFP8 | AITER_MXFP6 |
-                        AITER_F8F6 | AITER_F6F6      attention kernel and format (AITER = MHA v3, the
+                        AITER_F8F6 | AITER_F6F6 | AITER_F6F4 | AITER_MXFP4
+                                                     attention kernel and format (AITER = MHA v3, the
                                                      others MHA v4)
     --gemm_quantization none | fp6                   fp6: A6W6 (MXFP6) linear_qkv and linear_proj, MXFP8
                                                      MoE experts; none: bf16 everywhere
@@ -43,6 +44,8 @@ ATTENTION_FORMATS = {
     "AITER_MXFP6": ("v4", "MXFP6"),
     "AITER_F8F6": ("v4", "F8F6"),
     "AITER_F6F6": ("v4", "F6F6"),
+    "AITER_F6F4": ("v4", "F6F4"),
+    "AITER_MXFP4": ("v4", "MXFP4"),
 }
 
 
