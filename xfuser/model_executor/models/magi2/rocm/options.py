@@ -11,10 +11,10 @@ an xDiT CLI / config flag or is the best available kernel.
     --attention_backend AITER | AITER_BF16 | AITER_BF16FP8 | AITER_I8FP8 | AITER_MXFP8 | AITER_MXFP6 |
                         AITER_F8F6 | AITER_F6F6      attention kernel and format (AITER = MHA v3, the
                                                      others MHA v4)
-    --gemm_quantization none | fp6                   fp6: A6W6 (MXFP6) GEMMs on the shared-weight layers
-                                                     and MXFP8 MoE experts; none: bf16 everywhere
-                                                     (QUANT_TARGETS; MAGI-2's split keeps linear_qkv,
-                                                     split/merge and the shared experts bf16)
+    --gemm_quantization none | fp6                   fp6: A6W6 (MXFP6) linear_qkv and linear_proj, MXFP8
+                                                     MoE experts; none: bf16 everywhere
+                                                     (QUANT_TARGETS; MAGI-2's split keeps split/merge
+                                                     and the shared experts bf16)
     --use_parallel_vae                               turbo VAE windows decoded across the ranks
     --height / --width above the preview size        the 1080p-class refiner stage, to that size
 
@@ -30,10 +30,10 @@ from typing import FrozenSet, Optional, Tuple
 import torch
 
 QUANT_TARGETS = ("linear_proj", "linear_qkv", "split_linear", "merge_linear", "shared_expert", "moe_experts")
-# MAGI-2's default high-precision targets under --gemm_quantization fp6 (gemm_high_precision_targets: model):
-# the GEMMs that overlap the expert-parallel round trip gain little from A6W6 (measured -1.8% e2e for all of
-# them) and keep bf16.
-DEFAULT_HIGH_PRECISION = frozenset({"linear_qkv", "split_linear", "merge_linear", "shared_expert"})
+# The targets --gemm_quantization fp6 keeps in bf16: the split/merge linears and shared experts overlap the
+# expert-parallel SDMA round trip, so A6W6 there is hidden (all three with linear_qkv: -1.8% e2e; linear_qkv
+# alone: -1.5%, 4-step PSNR unchanged).
+DEFAULT_HIGH_PRECISION = frozenset({"split_linear", "merge_linear", "shared_expert"})
 ATTENTION_FORMATS = {
     "AITER": ("v3", "BF16"),
     "AITER_BF16": ("v4", "BF16"),
