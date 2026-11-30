@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import math
 
-import os
 
 import torch
 import triton
@@ -30,22 +29,6 @@ def _swiglu7_fwd(gate, up, out_dtype: tl.constexpr):
     sig = tl.sigmoid(SWIGLU7_ALPHA * gate_clamped)
     swish = gate_clamped * sig
     return (swish * (up_clamped + SWIGLU7_BIAS)).to(out_dtype)
-
-
-@triton.jit
-def _fake_mx(h, BLOCK_T: tl.constexpr, BLOCK_DE: tl.constexpr, EMIN: tl.constexpr, EMAX: tl.constexpr,
-             MBITS: tl.constexpr, VMAX: tl.constexpr):
-    """Round h [BLOCK_T, BLOCK_DE] (fp32) through an MX format, blocks of 32 along dim 1."""
-    g = tl.reshape(h, [BLOCK_T, BLOCK_DE // 32, 32])
-    amax = tl.maximum(tl.max(tl.abs(g), axis=2), 1e-30)
-    scale = tl.exp2(tl.ceil(tl.log2(amax / VMAX)))
-    y = g / scale[:, :, None]
-    a = tl.abs(y)
-    e = tl.minimum(tl.maximum(tl.floor(tl.log2(tl.maximum(a, tl.exp2(EMIN * 1.0)))), EMIN * 1.0), EMAX * 1.0)
-    step = tl.exp2(e - MBITS)
-    q = tl.minimum(tl.floor(a / step + 0.5) * step, VMAX)
-    q = tl.where(y < 0, -q, q) * scale[:, :, None]
-    return tl.reshape(q, [BLOCK_T, BLOCK_DE])
 
 
 @triton.jit
@@ -101,11 +84,6 @@ def _mh_moe_fwd_kernel(
     BLOCK_DE: tl.constexpr,
     ACC_DTYPE: tl.constexpr = tl.float32,
     DETERMINISTIC: tl.constexpr = False,
-    FAKE_H: tl.constexpr = False,
-    H_EMIN: tl.constexpr = 0,
-    H_EMAX: tl.constexpr = 0,
-    H_MBITS: tl.constexpr = 0,
-    H_VMAX: tl.constexpr = 1.0,
 ):
     tile_id = tl.program_id(0)
 
@@ -168,11 +146,7 @@ def _mh_moe_fwd_kernel(
             gate_acc += tl.dot(x_block, w_gate)
             up_acc += tl.dot(x_block, w_up)
 
-        if FAKE_H:
-            hidden = _swiglu7_fwd(gate_acc, up_acc, tl.float32)
-            hidden = _fake_mx(hidden, BLOCK_T, BLOCK_DE, H_EMIN, H_EMAX, H_MBITS, H_VMAX).to(wd_ptr.dtype.element_ty)
-        else:
-            hidden = _swiglu7_fwd(gate_acc, up_acc, wd_ptr.dtype.element_ty)
+        hidden = _swiglu7_fwd(gate_acc, up_acc, wd_ptr.dtype.element_ty)
 
         w_down = tl.load(
             wd_ptr
@@ -249,9 +223,6 @@ def _scatter_back(
 
 def _select_block_config() -> tuple[int, int, int, int, int]:
     """(BLOCK_T, BLOCK_DH, BLOCK_DE, NUM_STAGES, NUM_WARPS) for d_head=256."""
-    override = os.environ.get("MAGI2_TRITON_MOE_CFG")
-    if override:
-        return tuple(int(v) for v in override.split(","))
     if torch.version.hip is not None:
         # gfx950 tile sweep (EP 4 MoE call, 174k rows, 768 experts): 4 warps and 256-token tiles,
         # 3.8 ms against 6.5 ms for the Hopper tiles below.
@@ -260,15 +231,6 @@ def _select_block_config() -> tuple[int, int, int, int, int]:
     if major >= 10:  # Blackwell
         return (128, 64, 32, 2, 8)
     return (128, 64, 32, 2, 8)  # Hopper
-
-
-def _fake_h_kwargs():
-    """MAGI2_FAKE_MOE_A: round the SwiGLU output H through an MX format before the down GEMM."""
-    fmt = os.environ.get("MAGI2_FAKE_MOE_A", "").lower()
-    if not fmt:
-        return {}
-    emin, emax, mbits, vmax = {"mxfp8": (-6, 8, 3, 448.0), "mxfp6": (0, 2, 3, 7.5), "mxfp4": (0, 2, 1, 6.0)}[fmt]
-    return dict(FAKE_H=True, H_EMIN=emin, H_EMAX=emax, H_MBITS=mbits, H_VMAX=vmax)
 
 
 def mh_moe_fwd_func(
@@ -359,7 +321,6 @@ def mh_moe_fwd_func(
         BLOCK_DE=BLOCK_DE,
         ACC_DTYPE=tl.float32,
         DETERMINISTIC=deterministic,
-        **_fake_h_kwargs(),
         num_stages=NUM_STAGES,
         num_warps=NUM_WARPS,
     )

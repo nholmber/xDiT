@@ -2030,14 +2030,18 @@ class Adapter(torch.nn.Module):
 
 
 def _rocm_fused() -> bool:
-    """MAGI2_REFINER_FUSED=1: the refiner's ROCm fused kernels (glue the reference runs as torch ops)."""
-    return torch.version.hip is not None and os.environ.get("MAGI2_REFINER_FUSED", "0") == "1"
+    """The refiner's ROCm fused kernels (on with the ROCm kernels; rocm/options.py)."""
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().fused_kernels
 
 
 def _rocm_a6w6() -> bool:
-    """MAGI2_REFINER_A6W6=1 (with MAGI2_REFINER_FUSED=1): the shared-weight layers' QKV, output, up and
-    down projections in MXFP6 on the FlyDSL A6W6 GEMM (rocm/a6w6_linear.py)."""
-    return _rocm_fused() and os.environ.get("MAGI2_REFINER_A6W6", "0") == "1"
+    """The shared-weight layers' QKV, output, up and down projections in MXFP6 on the FlyDSL A6W6 GEMM:
+    with --gemm_quantization fp6 (validated at 100 steps, visually the same as bf16)."""
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return _rocm_fused() and bool(options.get().quantized)
 
 
 def _a6w6_linear(lin, x, n_pad: int = 0, k_pad: int = 0):
@@ -2058,7 +2062,7 @@ def _a6w6_linear(lin, x, n_pad: int = 0, k_pad: int = 0):
 
 
 def _refiner_compile(fn):
-    if torch.version.hip is not None and os.environ.get("MAGI2_REFINER_COMPILE", "0") != "1":
+    if torch.version.hip is not None:  # eager on ROCm (Dynamo fails on the empty audio mask)
         return fn
     return torch.compile(dynamic=True, fullgraph=False)(fn)
 
@@ -2337,7 +2341,7 @@ class Transformer(torch.nn.Module):
         self.post_adapter: PostAdapter = PostAdapter(self.config)
 
     # Upstream wraps this in torch.compile(dynamic=True); on ROCm Dynamo fails on the empty audio
-    # mask (fake-tensor shape error), so it runs eager unless MAGI2_REFINER_COMPILE=1.
+    # mask (fake-tensor shape error), so it runs eager on ROCm.
     @_refiner_compile
     def forward(
         self,

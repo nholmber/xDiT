@@ -1,4 +1,4 @@
-"""MAGI-2 multi-head MoE as one fused FlyDSL kernel (MAGI2_MOE_BACKEND=flydsl).
+"""MAGI-2 multi-head MoE as one fused FlyDSL kernel (bf16 experts, --gemm_quantization none).
 
 One workgroup per BM-row block of one (flattened head*expert) expert, the rows in AITER
 moe_sorting order:

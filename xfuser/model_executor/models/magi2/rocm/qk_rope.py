@@ -1,4 +1,4 @@
-"""Fused attention prologue / epilogue for MAGI-2 (MAGI2_FUSED_QK=1).
+"""Fused attention prologue / epilogue for MAGI-2 (on with the ROCm kernels).
 
 Prologue, one kernel instead of split, three clones, two per-modality RMSNorms, three index_selects
 and the eager rotate-half RoPE: from the packed QKV projection [T, 3*H*D] in modality-grouped
@@ -8,7 +8,6 @@ each [T, H, D] bf16, computed in fp32 and rounded once (as the reference, whose 
 
 Epilogue: out_perm[p] = out[perm[p]] * sigmoid(g[p]) in bf16, [T, H*D] in permuted order.
 """
-import os
 
 import torch
 import triton
@@ -16,7 +15,9 @@ import triton.language as tl
 
 
 def enabled() -> bool:
-    return os.environ.get("MAGI2_FUSED_QK", "0") == "1"
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().fused_kernels
 
 
 @triton.jit

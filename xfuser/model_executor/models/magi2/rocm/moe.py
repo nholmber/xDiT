@@ -1,4 +1,4 @@
-"""MAGI-2 multi-head MoE on AITER fused_moe (MAGI2_MOE_BACKEND=aiter).
+"""MAGI-2 multi-head MoE: the fused FlyDSL kernels (MXFP8 or bf16 experts, per --gemm_quantization) and their weight prep.
 
 Each (token, head) row of d_head=256 is routed to top-k of its head's experts; flattening the
 expert id to ``head * num_experts + expert`` turns the multi-head MoE into a standard MoE over
@@ -8,7 +8,6 @@ H * E experts, which AITER's 2-stage fused_moe runs. SwiGLU7 is gpt-oss's clampe
 The expert weights are converted once to AITER's layout (gate|up stacked as [E, 2I, D], down as
 [E, D, I], both shuffled) and the original parameters are released.
 """
-import os
 
 import torch
 
@@ -16,7 +15,9 @@ SWIGLU_LIMIT = 7.0
 
 
 def backend() -> str:
-    return os.environ.get("MAGI2_MOE_BACKEND", "triton").lower()
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().moe_backend
 
 
 def prepare(moe) -> None:
@@ -35,24 +36,10 @@ def prepare(moe) -> None:
     torch.cuda.empty_cache()
 
 
-def flydsl_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
-    """The fused one-stage FlyDSL kernel (rocm/flydsl_mhmoe.py) on the same weight layout."""
-    from .flydsl_mhmoe import fused_mhmoe
-
-    prepare(moe)
-    S, H, D = x_heads.shape
-    K = topk_indices.shape[-1]
-    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
-    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
-    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float().contiguous()
-    out = fused_mhmoe(x_heads.reshape(S * H, D).contiguous(), moe._aiter_w1, moe._aiter_w2, topk_w, topk_ids,
-                      swiglu_limit=SWIGLU_LIMIT, BM=64, TILE_I=128, sub=2)
-    return out.view(S, H, D)
-
 
 def _flat_routes(moe, x_heads, topk_probs, topk_indices):
     """(topk_ids int32 [S*H, K] flattened head*expert ids, topk_w fp32 [S*H, K]); already flat when the fused
-    router (MAGI2_ROUTER=fused) produced them."""
+    router produced them."""
     if topk_indices.dim() == 2:
         return topk_indices, topk_probs
     S, H, _ = x_heads.shape
@@ -90,25 +77,3 @@ def flydsl_mx8_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk
     return out.view(S, H, D)
 
 
-def aiter_mh_moe(moe, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
-    """x_heads [S, H, D]; topk_probs / topk_indices [H, S, K] (per-head expert ids). Returns [S, H, D]."""
-    from aiter import ActivationType, QuantType
-    from aiter.fused_moe import fused_moe
-
-    prepare(moe)
-    S, H, D = x_heads.shape
-    K = topk_indices.shape[-1]
-    head_base = torch.arange(H, device=x_heads.device, dtype=topk_indices.dtype).view(H, 1, 1) * moe.num_experts
-    topk_ids = (topk_indices + head_base).permute(1, 0, 2).reshape(S * H, K).to(torch.int32)
-    topk_w = topk_probs.permute(1, 0, 2).reshape(S * H, K).float()
-    out = fused_moe(
-        x_heads.reshape(S * H, D),
-        moe._aiter_w1,
-        moe._aiter_w2,
-        topk_w,
-        topk_ids,
-        activation=ActivationType.Swiglu,
-        quant_type=QuantType.No,
-        swiglu_limit=SWIGLU_LIMIT,
-    )
-    return out.view(S, H, D)

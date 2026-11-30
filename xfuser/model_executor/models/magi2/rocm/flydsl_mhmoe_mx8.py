@@ -1,4 +1,4 @@
-"""MAGI-2 multi-head MoE in MXFP8, one fused FlyDSL kernel (MAGI2_MOE_BACKEND=flydsl_mx8). Prototype.
+"""MAGI-2 multi-head MoE in MXFP8, one fused FlyDSL kernel (MoE experts under --gemm_quantization fp6).
 
 Same structure as flydsl_mhmoe_v2.py (one workgroup per BM-row block of one flattened head*expert
 expert, rows in AITER moe_sorting order), on gfx950's scaled MFMA (v_mfma_scale_f32_16x16x128_f8f6f4):

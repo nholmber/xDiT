@@ -1,4 +1,4 @@
-"""FlyDSL residual add + RMSNorm for the refiner's shared-weight layers (MAGI2_REFINER_FUSED=1):
+"""FlyDSL residual add + RMSNorm for the refiner's shared-weight layers:
 
     r = res + delta          (FP32 residual; delta BF16 or FP32, or none)
     y = bf16(r * rsqrt(mean(r^2) + eps) * (w + 1))

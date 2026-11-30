@@ -14,9 +14,8 @@ and keys into packed varlen batches (one batch entry per group) and makes one AI
 the union of a group's key ranges is exactly FFA's result when they do not overlap, which holds for
 the refiner's ranges (checked when the plan is built).
 
-Inference only. MAGI2_REFINER_ATTN_CHUNK_KEYS bounds the keys gathered per call (default 16M).
+Inference only. The gather fallback bounds the keys gathered per call (16M).
 """
-import os
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -58,7 +57,7 @@ class FlexPlan:
         for a, b in zip(qs, qs[1:]):
             if b[0] < a[1]:
                 raise ValueError(f"overlapping query ranges {a} {b}: not supported by the ROCm flex attention")
-        budget = int(os.environ.get("MAGI2_REFINER_ATTN_CHUNK_KEYS", str(16 << 20)))
+        budget = 16 << 20
         full_q: List[int] = []
         chunks = []
         cur = {"q": [], "k": [], "cq": [0], "ck": [0], "mq": 0, "mk": 0}
@@ -236,7 +235,7 @@ def flex_attention(q, k, v, q_ranges, k_ranges):
         if len(_plans) > 8:
             _plans.clear()
         plan = None
-        if os.environ.get("MAGI2_REFINER_ATTN", "paged") == "paged":
+        if True:
             try:
                 plan = PagedPlan(q_ranges, k_ranges, total, q.device)
             except ValueError as ex:

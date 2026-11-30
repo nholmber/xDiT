@@ -1,4 +1,4 @@
-"""MAGI-2 hyper-connections (mHC) on AITER's DeepSeek-V4 mHC kernels (MAGI2_MHC_BACKEND=aiter).
+"""MAGI-2 hyper-connections (mHC) on AITER's DeepSeek-V4 mHC kernels (on with the ROCm kernels).
 
 MAGI-2's mHC is DeepSeek's: the 4-stream residual s [T, 4, C] is RMS-normed over 4*C, projected by
 phi to 24 logits (4 pre, 4 post, 16 residual), and
@@ -19,7 +19,6 @@ with k = 1 / sqrt(4 * C). AITER's mhc_pre_dsv4 / mhc_post_dsv4 compute the same 
   with res[i, j] over j.
 """
 import math
-import os
 
 import torch
 
@@ -27,7 +26,9 @@ N_STREAM = 4
 
 
 def enabled() -> bool:
-    return os.environ.get("MAGI2_MHC_BACKEND", "triton").lower() == "aiter"
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().fused_kernels
 
 
 def _params(layer, which: str):
@@ -103,8 +104,6 @@ def post(layer_output: torch.Tensor, s: torch.Tensor, post_mix: torch.Tensor, co
 
 def layer_forward(layer, hidden_states, rope, varlen_handler, modality_dispatcher, cp_split_sizes):
     """TransformerLayer.forward with the mHC on AITER."""
-    if os.environ.get("MAGI2_MHC_CHECK", "0") == "1":
-        check_layer(layer, hidden_states, modality_dispatcher)
     n = N_STREAM
     T = hidden_states.shape[0]
     s = hidden_states.reshape(T, n, -1)
@@ -118,44 +117,3 @@ def layer_forward(layer, hidden_states, rope, varlen_handler, modality_dispatche
     return s.reshape(T, -1)
 
 
-_checked = set()
-
-
-def check_layer(layer, hidden_states, modality_dispatcher):
-    """MAGI2_MHC_CHECK=1: compare the AITER mHC with MAGI's on this layer's real input, once per layer."""
-    import torch.distributed as dist
-
-    if id(layer) in _checked:
-        return
-    _checked.add(id(layer))
-    n = N_STREAM
-    T = hidden_states.shape[0]
-    s = hidden_states.reshape(T, n, -1)
-    h_post_, h_res_, x_ref = layer._forward_mhc_pre_attn(s, modality_dispatcher)
-    p, c, x_new = pre(layer, s, modality_dispatcher.group_size_cpu, "attn")
-    h_post, h_res = layer.mhc_handler.compute_hpost_and_hres(
-        abh_post=(layer.mhc_alpha_post_attn, layer.mhc_bias_post_attn, h_post_),
-        abh_res=(layer.mhc_alpha_res_attn, layer.mhc_bias_res_attn, h_res_),
-        out_dtype=torch.float32,
-    )
-    fake_out = torch.randn(T, s.shape[-1], device=s.device, dtype=s.dtype)
-    s_ref = layer.mhc_handler.apply_hpost_and_hres(res=s, out=fake_out, h_post=h_post.to(s.dtype), h_res=h_res.to(s.dtype))
-    s_new = post(fake_out, s, p, c)
-
-    def rel(a, b):
-        return ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30)).item()
-
-    index = len(_checked) - 1
-    res_rel = rel(c.transpose(1, 2), h_res)
-    dump = os.environ.get("MAGI2_MHC_DUMP")
-    if dump and res_rel > 1e-2 and (not dist.is_initialized() or dist.get_rank() == 0):
-        os.makedirs(dump, exist_ok=True)
-        torch.save({"layer": index, "s": s.cpu(), "groups": modality_dispatcher.group_size_cpu},
-                   os.path.join(dump, f"layer{index:02d}.pt"))
-    if not dist.is_initialized() or dist.get_rank() == 0:
-        print(
-            f"[mhc check] layer {index} T {T} groups {modality_dispatcher.group_size_cpu} "
-            f"|s| {s.float().abs().max().item():.3g} x_in rel {rel(x_new, x_ref):.2e} post rel {rel(p.squeeze(-1), h_post):.2e} "
-            f"res rel {rel(c.transpose(1, 2), h_res):.2e} stream rel {rel(s_new, s_ref):.2e}",
-            flush=True,
-        )

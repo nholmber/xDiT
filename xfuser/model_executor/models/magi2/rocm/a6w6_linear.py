@@ -1,10 +1,11 @@
-"""A6W6 (MXFP6 activations and weights) linear_proj on AITER's FlyDSL 4-wave host GEMM
-(MAGI2_A6W6_PROJ=1).
+"""A6W6 (MXFP6 activations and weights) GEMMs on AITER's FlyDSL 4-wave host GEMM, for the MAGI-2 linears
+that --gemm_quantization fp6 selects (rocm/options.py).
 
-The kernel (gemm_a6w6_4wave_host) is on an AITER branch that the container's AITER does not have
-yet: MAGI2_A6W6_AITER points at that checkout (default /magi2/aiter-mk), and its FlyDSL kernels
-directory is put first on the container AITER's aiter.ops.flydsl.kernels path, so those modules
-(and only those) come from the branch. quant_mxfp6_gemm is the container AITER's.
+The kernel (gemm_a6w6_4wave_host) and the FlyDSL helpers the MAGI-2 kernels share are on an AITER branch
+(nholmber/aiter post-attn-mono) that released AITER does not have yet. Until they land, that checkout must be
+at AITER_BRANCH_KERNELS (the deployment image mounts it there); its FlyDSL kernels directory is put first on
+the installed AITER's aiter.ops.flydsl.kernels path, so those modules (and only those) come from it.
+quant_mxfp6_gemm is the installed AITER's.
 
 Quality: MXFP6 linear_proj input and weights were checked at 100 steps with mxfp6_fake.py
 (visually the same video; below the bf16 run-to-run spread).
@@ -16,8 +17,14 @@ import torch
 _compiled = {}
 
 
+AITER_BRANCH_KERNELS = "/magi2/aiter-mk"
+
+
 def enabled() -> bool:
-    return os.environ.get("MAGI2_A6W6_PROJ", "0") == "1"
+    """linear_proj in A6W6 (--gemm_quantization fp6, linear_proj not kept high precision)."""
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().quant("linear_proj")
 
 
 def _kernels():
@@ -34,7 +41,7 @@ def _kernels():
 
         chip_info.get_cdna4_num_xcds = get_cdna4_num_xcds
 
-    root = os.environ.get("MAGI2_A6W6_AITER", "/magi2/aiter-mk")
+    root = AITER_BRANCH_KERNELS
     kdir = os.path.join(root, "aiter", "ops", "flydsl", "kernels")
     if kdir not in kpkg.__path__:
         kpkg.__path__.insert(0, kdir)
@@ -86,11 +93,11 @@ class A6W6Linear:
         return self.gemm(a, a_scale, x.shape[0], out)
 
 
-def gemms_enabled() -> bool:
-    """MAGI2_A6W6_GEMMS=1: the shared-weight layers' other bf16 GEMMs (K/V and Q projections, MoE split and
-    merge, shared experts) on the A6W6 GEMM too (quality: 100-step MXFP6 fake-quant of all of them is
-    visually the same as bf16)."""
-    return os.environ.get("MAGI2_A6W6_GEMMS", "0") == "1"
+def quantized(target: str) -> bool:
+    """Whether a MAGI-2 quantization target (rocm/options.py QUANT_TARGETS) runs in A6W6."""
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().quant(target)
 
 
 def quant(x: torch.Tensor):

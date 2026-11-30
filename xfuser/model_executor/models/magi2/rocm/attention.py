@@ -6,7 +6,6 @@ sink is folded in afterwards, as MagiAttention's correct_attn_out_lse_with_sink 
     out <- out * sigmoid(lse - lse_sink),   lse <- logaddexp(lse, lse_sink)
 Inference only: there is no backward.
 """
-import os
 from typing import Optional
 
 import torch
@@ -38,7 +37,7 @@ def correct_out_lse_with_sink(out: torch.Tensor, lse: torch.Tensor, sink: Option
     return out, torch.logaddexp(lse, lse_sink[:, None])
 
 
-_DEBUG_SHAPES = os.environ.get("MAGI2_DEBUG_ATTN", "0") == "1"
+_DEBUG_SHAPES = False
 _debug_seen = set()
 
 
@@ -48,7 +47,7 @@ def _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sof
         if key not in _debug_seen:
             _debug_seen.add(key)
             print(f"[magi2 attn] q {tuple(q.shape)} k {tuple(k.shape)} cu_q {key[1]} cu_k {key[2]}", flush=True)
-    if _BACKEND == "v4" and not causal:
+    if _backend() == "v4" and not causal:
         return _varlen_v4(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
     return _aiter().flash_attn_varlen_func(
         q,
@@ -64,16 +63,24 @@ def _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sof
     )
 
 
-_BACKEND = os.environ.get("MAGI2_ATTN_BACKEND", "v4").lower()  # v3: AITER v3 varlen
+def _backend() -> str:
+    """v4 (AITER MHA v4) or v3 (AITER v3 varlen), from --attention_backend."""
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().attn_backend
 _V4_MIN_SEGMENT = 1024  # shorter segments (CP padding tails) go to v3 rather than pad a v4 batch row
 
 
-_FORMAT = os.environ.get("MAGI2_ATTN_FORMAT", "BF16").upper()
+def _format() -> str:
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().attn_format
 
 
 def _attn_format():
     """None for BF16 (batched with per-batch key lengths); else (qk, v, scale-mode kwargs) for mha_v4."""
-    if _FORMAT == "BF16":
+    fmt_name = _format()
+    if fmt_name == "BF16":
         return None
     from aiter.ops.mha_v4 import AttentionFormat as F
     from aiter.ops.mha_v4 import AttentionScaleMode as M
@@ -89,9 +96,9 @@ def _attn_format():
         "F8F6": (fp8, F.MXFP6, {}),
         "F6F6": (F.MXFP6, F.MXFP6, {}),
     }
-    if _FORMAT not in recipes:
-        raise ValueError(f"MAGI2_ATTN_FORMAT={_FORMAT}: one of BF16, {', '.join(recipes)}")
-    return recipes[_FORMAT]
+    if fmt_name not in recipes:
+        raise ValueError(f"attention format {fmt_name}: one of BF16, {', '.join(recipes)}")
+    return recipes[fmt_name]
 
 
 _CU_PAIRS = {}

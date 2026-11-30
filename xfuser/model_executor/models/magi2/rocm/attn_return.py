@@ -1,4 +1,4 @@
-"""FP8 Ulysses return of the attention output (MAGI2_SDMA_FP8_RETURN=1).
+"""FP8 Ulysses return of the attention output (--use_fp8_comms).
 
 The attention rank folds the sink into its output and quantizes it to FP8 (E4M3, an FP32 scale per
 token and head, i.e. per 128 values) straight into the send buffer, laid out per destination rank:
@@ -12,7 +12,6 @@ dequantizes in the gate/permute pass it already runs before linear_proj.
 
 Triton for now (as the bf16 gate/permute); a FlyDSL port goes with the rest of the prologue/epilogue.
 """
-import os
 
 import torch
 import triton
@@ -22,7 +21,9 @@ FP8_MAX = 448.0
 
 
 def enabled() -> bool:
-    return os.environ.get("MAGI2_SDMA_FP8_RETURN", "0") == "1"
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().fp8_return and options.get().sdma
 
 
 def block_bytes(T: int, h: int, D: int) -> int:

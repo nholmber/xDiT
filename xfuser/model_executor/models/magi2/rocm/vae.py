@@ -1,4 +1,4 @@
-"""Turbo VAE decode across the context-parallel group (MAGI2_PARALLEL_VAE=1).
+"""Turbo VAE decode across the context-parallel group (--use_parallel_vae).
 
 TurboVAED decodes the latent video in overlapping temporal windows (a first chunk, then windows of
 `step` latent frames with one frame of context on each side), each decoded on its own with no state
@@ -6,7 +6,6 @@ carried between windows. So the windows are spread round-robin over the ranks an
 the decoded frames: the same windows and trims as `TurboVAED._sliding_window_decode`, so the
 result is identical to the single-GPU decode.
 """
-import os
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -15,7 +14,9 @@ import torch.distributed as dist
 
 
 def enabled() -> bool:
-    return os.environ.get("MAGI2_PARALLEL_VAE", "0") == "1"
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get().parallel_vae
 
 
 def _windows(num_frames: int, first: int, step: int) -> List[Tuple[int, int, bool, int, int]]:
@@ -53,10 +54,12 @@ def sliding_window_decode(vae, z: torch.Tensor, group: dist.ProcessGroup) -> Opt
         num_frames += pad
 
     windows = _windows(num_frames, first, step)
-    # The rank holding the text encoder (MAGI2_TEXT_ENC_RANK=last, the 1080p setting) has no room for a
-    # 1080p window: the others decode.
+    # With the refiner, the last rank holds the text encoder and has no room for a 1080p window: the
+    # others decode.
+    from xfuser.model_executor.models.magi2.rocm import options
+
     decoders = list(range(world))
-    if os.environ.get("MAGI2_TEXT_ENC_RANK", "first") == "last" and world > 1:
+    if options.get().refiner_size is not None and world > 1:
         decoders = decoders[:-1]
 
     def owner_of(w):
@@ -104,10 +107,5 @@ def decode_video(engine, latent: torch.Tensor, group: dist.ProcessGroup):
         decoded = sliding_window_decode(engine.turbo_vae, z, group)
     if decoded is None:
         return None
-    if os.environ.get("MAGI2_PARALLEL_VAE_CHECK", "0") == "1":
-        with torch.no_grad():
-            ref = engine.turbo_vae.decode(z).float()
-        print(f"[parallel vae] shape {tuple(decoded.shape)} vs {tuple(ref.shape)} max |diff| "
-              f"{(decoded - ref).abs().max().item():.3e}", flush=True)
     video = decoded.float().mul(0.5).add(0.5).clamp(0, 1)
     return list(video.cpu().permute(0, 2, 3, 4, 1).mul(255).numpy().astype(np.uint8))

@@ -1,4 +1,4 @@
-"""MAGI-2 multi-head MoE router as one FlyDSL kernel (MAGI2_ROUTER=fused). Base version for a hill climb.
+"""MAGI-2 multi-head MoE router as one FlyDSL kernel (with the fused MoE kernels).
 
 Replaces, per MoE layer, the fp32 einsum (incl. the x.float() copy), AITER biased_grouped_topk once per
 head, and the permute/reshape/head-offset copies that build the MoE kernels' inputs:

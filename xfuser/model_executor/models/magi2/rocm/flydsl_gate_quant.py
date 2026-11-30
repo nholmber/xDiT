@@ -1,5 +1,5 @@
 """FlyDSL: the FP8 Ulysses return (attn_return.py layout) -> sigmoid gate -> modality permute -> MXFP6 A
-of linear_proj, in one pass (MAGI2_SDMA_FP8_RETURN=1 with MAGI2_A6W6_PROJ=1).
+of linear_proj, in one pass (--use_fp8_comms with --gemm_quantization fp6).
 
 Replaces attn_return.gate_permute_fp8 (Triton, bf16 out) plus quant_mxfp6_gemm. One wave per output
 row p (permuted order; source token perm[p]): lane l holds columns 512 c + 8 l .. + 7 of chunk c,

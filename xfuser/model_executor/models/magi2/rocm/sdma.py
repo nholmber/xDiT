@@ -3,40 +3,36 @@
 Both have the exchange's shape: send head block p of every token to rank p, compute on the whole
 sequence for those heads, send each rank its rows back.
 
-- Ulysses attention (MAGI2_SDMA_ULYSSES=1): Q/K/V [T_local, H, d] over the context-parallel group;
+- Ulysses attention (--ulysses_a2a sdma): Q/K/V [T_local, H, d] over the context-parallel group;
   the computation is MAGI-2's varlen attention with sink tokens.
-- Expert-parallel MoE (MAGI2_SDMA_EP=1): the MoE input [S, H_moe, 256] over the expert-parallel
+- Expert-parallel MoE (--ulysses_a2a sdma): the MoE input [S, H_moe, 256] over the expert-parallel
   group; the computation is routing plus the multi-head MoE for this rank's heads. This is exactly
   ep_dispatch / ep_undispatch: rank p's rows land at rows [p*S, (p+1)*S).
 
-MAGI2_SDMA_RCCL=1 runs the same exchanges with RCCL all-to-alls (same layouts) for A/B checks.
 The exchanges are round trips, so their buffers are reused safely across calls (see ulysses.py).
 """
-import os
 from typing import Callable
 
 import torch
 import torch.distributed as dist
 
 
-def _flag(name: str) -> bool:
-    return os.environ.get(name, "0") == "1"
+def _o():
+    from xfuser.model_executor.models.magi2.rocm import options
+
+    return options.get()
 
 
 def ulysses_enabled() -> bool:
-    return _flag("MAGI2_SDMA_ULYSSES")
+    return _o().sdma
 
 
 def ep_enabled() -> bool:
-    return _flag("MAGI2_SDMA_EP")
+    return _o().sdma
 
 
 def _rccl() -> bool:
-    return _flag("MAGI2_SDMA_RCCL")
-
-
-def _head_groups(name: str) -> int:
-    return int(os.environ.get(name, "1"))
+    return False
 
 
 def head_round_trip(
@@ -72,12 +68,11 @@ def head_round_trip(
 def attention(q, k, v, group, attend_rows, head_groups=None):
     """Ulysses attention: q/k/v [T_local, H, d] -> [T_local, H, d]. `attend_rows(q, k, v, offset, heads)`
     attends over the whole sequence for heads [offset, offset+heads) of this rank's head block."""
-    hg = head_groups or _head_groups("MAGI2_SDMA_ULYSSES_HEAD_GROUPS")
-    return head_round_trip(q, attend_rows, group, hg, extra=(k, v), concurrent=_flag("MAGI2_SDMA_ULYSSES_CONCURRENT"))
+    return head_round_trip(q, attend_rows, group, head_groups or 1, extra=(k, v))
 
 
 def overlap_enabled() -> bool:
-    return _flag("MAGI2_SDMA_EP_OVERLAP")
+    return _o().sdma
 
 
 def moe_send(x_heads: torch.Tensor, group: dist.ProcessGroup):
@@ -144,7 +139,7 @@ def moe(x_heads, group, compute_rows):
 
 
 def early_kv_enabled() -> bool:
-    return _flag("MAGI2_SDMA_EARLY_KV")
+    return _o().sdma and _o().early_kv
 
 
 def attention_kv_first(kv_fn, q_fn, group: dist.ProcessGroup, attend_rows) -> torch.Tensor:
@@ -268,79 +263,6 @@ def attention_kv_first_packed_return(kv_fn, q_fn, group: dist.ProcessGroup, atte
     return box
 
 
-def attention_consumer_return(kv_fn, q_fn, aux_fn, group: dist.ProcessGroup, attend_pack, layout):
-    """Early-KV Ulysses attention whose return trip feeds a consumer GEMM (proj_consumer.py).
-
-    Sends K, V, then this owner's aux blocks (`aux_fn()` -> uint8 [P, aux_bytes] after Q's
-    projection, unflagged: Q's flag covers it), then Q. `attend_pack(q, k, v, aux_box, out)` fills
-    the local send buffer `out` (layout: Layout) from the attention output; each destination's codes
-    and scales go to its return inbox with one flagged route. Does not wait for the return: returns
-    (inbox, local, flags_ptr, reset), the consumer GEMM waits on the flag words at flags_ptr (word s
-    = rank s) for value 1, and `reset()` zeroes them after it (stream-ordered). Not over RCCL."""
-    from xfuser.core.distributed.sdma import transport, ulysses
-
-    L = layout
-    world = dist.get_world_size(group)
-    k, v = kv_fn()
-    _, T, h, d = k.shape
-    ex = ulysses.Exchange.make(world, 1, d, k.dtype, [T, T, T], [h, h, h], [(0, 0)] * 3, 1)
-    if _rccl():
-        raise RuntimeError("the consumer return needs the SDMA transport")
-    ulysses.begin(group, ex)
-    state = ulysses._state(group)
-    c = state.open
-    if c.rccl:
-        state.open = None
-        raise RuntimeError("the consumer return needs the SDMA transport (graph capture?)")
-    g = transport.group_for(group)
-    P, r = g.world, g.rank
-    aux_in = g.buffer("magi2_aux", P * L.aux_bytes)
-    ret = g.buffer("magi2_ret", L.nbytes)
-    local = _local(g, "magi2_ret_local", L.nbytes)
-    stream = torch.cuda.current_stream()
-    ulysses.send(group, 0, k.view(-1), tensors=(0,))
-    ulysses.send(group, 0, v.view(-1), tensors=(1,))
-    q = q_fn()
-    aux = aux_fn()
-    A = L.aux_bytes
-    aux_route = g.route(("magi2_aux", A), lambda: [[(p * A, aux_in, r * A, A)] for p in g.peers], None)
-    c.call.send(aux_route, aux, stream)
-    aux_box = aux_in.local[: P * A].view(P, A)
-    aux_box[r].copy_(aux[r])
-    ulysses.send(group, 0, q.view(-1), tensors=(2,))
-    state.open = None
-    inbox, _, _ = ulysses._buffers(g, ex)
-    c.call.wait(0, stream)
-    offs = ex.inbox_offsets[0]
-    kr, vr, qr = (ulysses._inbox(inbox, offs[t], 1, ex.inbox_rows(t), h, d, ex.dtype)[0] for t in range(3))
-    attend_pack(qr, kr, vr, aux_box, local)
-
-    def copies():
-        return [[(p * L.Bc, ret, r * L.Bc, L.Bc), (L.Soff + p * L.Bs, ret, L.Soff + r * L.Bs, L.Bs)] for p in g.peers]
-
-    ch = ulysses.MAX_HEAD_GROUPS
-    route = g.route(("magi2_ret", L.key()), copies, ch)
-    c.call.send(route, local, stream)
-    state.held = [aux]
-    c.call.end()
-    words = g._flags.local[ch * P * 4 : (ch + 1) * P * 4]
-
-    def reset():
-        words.zero_()
-
-    return ret.local, local, g._flags.ptr + ch * P * 4, reset
-
-
-_locals = {}
-
-
-def _local(g, name, nbytes):
-    """A plain device buffer per (group, name), grown on demand."""
-    key = (id(g), name)
-    buf = _locals.get(key)
-    if buf is None or buf.numel() < nbytes:
-        buf = _locals[key] = torch.zeros(nbytes, dtype=torch.uint8, device=g.device)
-    return buf
 
 
 def moe_send_peer_major(buf: torch.Tensor, group: dist.ProcessGroup, head_dim: int) -> None:

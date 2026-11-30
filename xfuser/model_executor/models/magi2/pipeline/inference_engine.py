@@ -184,9 +184,11 @@ class Magi2InferenceEngine:
         self.sampler = Magi2PreviewSampler(self.model, self.data_proxy, self.device, self.dtype)
         print_mem_info_rank_0("[magi2] after init")
 
-        # MAGI2_TEXT_ENC_RANK=last puts the text encoder (and its ~48 GB) on the group's last rank: the
-        # first rank also gathers and decodes the video, which at 1080p needs the room.
-        text_src = psm.get_global_ranks("cp")[-1 if os.environ.get("MAGI2_TEXT_ENC_RANK", "first") == "last" else 0]
+        # With the refiner the text encoder (and its ~48 GB) goes on the group's last rank: the first rank
+        # also gathers and decodes the video, which at 1080p needs the room.
+        from xfuser.model_executor.models.magi2.rocm import options as _magi2_options
+
+        text_src = psm.get_global_ranks("cp")[-1 if _magi2_options.get().refiner_size is not None else 0]
         self.text_embedding_broadcaster = DistBroadcaster(
             src_rank=text_src,
             group=psm.get_parallel_group("cp"),
