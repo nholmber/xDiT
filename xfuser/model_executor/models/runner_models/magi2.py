@@ -23,9 +23,7 @@ import torch
 import torch.distributed as dist
 
 from xfuser.config import xFuserArgs
-from xfuser.core.attention.spec import AttentionBackendType
 from xfuser.core.distributed import get_runtime_state, get_world_group, runtime_state_is_initialized
-from xfuser.model_executor.models.magi2.rocm.options import ATTENTION_FORMATS as _ATTENTION_BACKENDS
 from xfuser.model_executor.models.runner_models.base_model import (
     DefaultInputValues,
     DiffusionOutput,
@@ -117,9 +115,8 @@ class _Magi2Pipe:
 class xFuserMagi2PreviewModel(xFuserModel):
     attention_heads = 24
     attention_head_dims = frozenset({128})
-    # MAGI-2 runs its own attention (rocm/attention.py); these name its kernel and format (rocm/options.py).
-    supported_attn_backends = frozenset(AttentionBackendType[name] for name in _ATTENTION_BACKENDS)
-    unsupported_attn_backend_reason = "MAGI-2 runs AITER MHA v3 (AITER) or v4 (the AITER_* formats) itself."
+    # MAGI-2 runs its own attention (rocm/attention.py): --attention_backend names its kernel and format
+    # (rocm/options.py ATTENTION_FORMATS) and is checked when the model loads (_magi2_options).
 
     capabilities = ModelCapabilities(
         ulysses_degree=True,
