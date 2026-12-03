@@ -128,7 +128,8 @@ def moe_finish_overlapped(group: dist.ProcessGroup, compute_rows, between):
     result = torch.empty(b, s, P, ex.heads[0], d, dtype=ex.dtype, device=inbox.local.device)
     c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
     result[:, :, :, 0:h].copy_(ulysses._outbox(outbox, ex, 0, elt).permute(1, 2, 0, 3, 4))
-    c.call.end()
+    if c.call.end(stream):  # the stream waited for the engines to read the sources: no need to hold them
+        state.held = []
     return result.view(b, s, P * ex.heads[0], d)[0], extra
 
 
@@ -211,7 +212,8 @@ def attention_kv_first_peer_major(kv_fn, q_fn, group: dist.ProcessGroup, attend_
     ulysses._outbox(outbox, ex, 0, elt)[r].copy_(out.view(b, P, T, h, d)[:, r])
     state.held = [out]
     c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
-    c.call.end()
+    if c.call.end(stream):  # the stream waited for the engines to read the sources: no need to hold them
+        state.held = []
     return ulysses._outbox(outbox, ex, 0, elt)[:, 0], P
 
 
@@ -259,7 +261,8 @@ def attention_kv_first_packed_return(kv_fn, q_fn, group: dist.ProcessGroup, atte
     box[r].copy_(packed.view(P, B)[r])
     state.held = [packed]
     c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
-    c.call.end()
+    if c.call.end(stream):  # the stream waited for the engines to read the sources: no need to hold them
+        state.held = []
     return box
 
 
@@ -307,5 +310,6 @@ def moe_finish_peer_major(group: dist.ProcessGroup, compute_rows, between):
     state.held = [out]
     extra = between()
     c.call.wait(ulysses.MAX_HEAD_GROUPS, stream)
-    c.call.end()
+    if c.call.end(stream):  # the stream waited for the engines to read the sources: no need to hold them
+        state.held = []
     return ulysses._outbox(outbox, ex, 0, elt)[:, 0].reshape(P, s, h * d), extra

@@ -90,6 +90,8 @@ def _magi2_options(config, size: tuple, world: int, moe_heads: int):
     else:
         raise ValueError(f"MAGI-2 supports --gemm_quantization none or fp6; got {spec}")
 
+    if getattr(config, "ulysses_sdma_kernel_issue", False):
+        raise ValueError("MAGI-2's SDMA exchanges are issued from the host; --ulysses_sdma_kernel_issue is not supported")
     width, height = size
     refiner = (width, height) if width * height > _PREVIEW_PIXELS else None
     return opts.Magi2Options(
