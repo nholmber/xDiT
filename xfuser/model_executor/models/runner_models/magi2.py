@@ -76,6 +76,11 @@ def _magi2_options(config, size: tuple, world: int, moe_heads: int):
     if spec.is_pure("none"):
         quantized = frozenset()
     elif spec.is_pure("fp6"):
+        from xfuser.model_executor.models.magi2.rocm import a6w6_linear
+
+        if opts.rocm() and not a6w6_linear.available():
+            raise ValueError("MAGI-2 --gemm_quantization fp6 needs an AITER with the A6W6 host GEMM and the MXFP6 A "
+                             "store (aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host, mxfp6_a_store)")
         # xDiT's high-precision target overrides (--gemm_config) need a tiered low=fp4 profile, which MAGI-2
         # does not run; fp6 takes the model's own split.
         quantized = frozenset(opts.QUANT_TARGETS) - opts.DEFAULT_HIGH_PRECISION

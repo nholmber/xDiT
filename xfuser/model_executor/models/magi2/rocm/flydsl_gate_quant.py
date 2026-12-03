@@ -10,7 +10,6 @@ y = bf16(o * bf16(sigmoid(g))).
 """
 import torch
 
-from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _a6w6
 
 WAVES = 4
 CHUNK = 512
@@ -19,7 +18,6 @@ _a_bufs = {}
 
 
 def _build(P: int, HP: int, D: int):
-    _a6w6._kernels()  # the branch's FlyDSL kernels on the path first
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr import T as MT

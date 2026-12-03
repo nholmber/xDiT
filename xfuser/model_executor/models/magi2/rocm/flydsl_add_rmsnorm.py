@@ -10,14 +10,12 @@ holds columns 256 c + 4 l .. + 3 of chunk c.
 """
 import torch
 
-from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _a6w6
 
 WAVES = 4
 _compiled = {}
 
 
 def _build(D: int, eps: float, delta_kind: str):
-    _a6w6._kernels()
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr import const_expr, range_constexpr

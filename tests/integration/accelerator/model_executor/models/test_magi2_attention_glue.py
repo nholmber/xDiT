@@ -1,6 +1,5 @@
 """MAGI-2's FlyDSL attention prologue / epilogue (magi2/rocm/qk_rope.py, attn_return.py) against torch."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -22,8 +21,8 @@ def _gfx950_with_kernels():
     pytest.importorskip("aiter")
     from xfuser.model_executor.models.magi2.rocm import a6w6_linear
 
-    if not os.path.isdir(a6w6_linear.AITER_BRANCH_KERNELS):
-        pytest.skip(f"requires the AITER FlyDSL kernels at {a6w6_linear.AITER_BRANCH_KERNELS}")
+    if not a6w6_linear.available():
+        pytest.skip("requires an AITER with MAGI-2's FlyDSL kernels (gemm_a6w6_4wave_host, mxfp6_a_store)")
 
 
 def _norm(n_mod, seed):

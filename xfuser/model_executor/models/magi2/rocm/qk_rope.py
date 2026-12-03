@@ -17,7 +17,6 @@ partner half is a second 16-byte load of the same row rather than a lane exchang
 
 import torch
 
-from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _a6w6
 
 WAVES = 4
 D_HEAD = 128
@@ -31,7 +30,6 @@ def enabled() -> bool:
 
 
 def _flydsl():
-    _a6w6._kernels()  # the AITER branch's FlyDSL helpers on the path first
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 

@@ -1,6 +1,5 @@
 """MAGI-2's MX MoE weight prep (magi2/rocm/moe.py prepare_mx8 / prepare_mx6): chunked over experts, bit for bit."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -20,9 +19,8 @@ def _gfx950_with_kernels():
     pytest.importorskip("aiter")
     from xfuser.model_executor.models.magi2.rocm import a6w6_linear
 
-    if not os.path.isdir(a6w6_linear.AITER_BRANCH_KERNELS):
-        pytest.skip(f"requires the AITER FlyDSL kernels at {a6w6_linear.AITER_BRANCH_KERNELS}")
-    a6w6_linear._kernels()
+    if not a6w6_linear.available():
+        pytest.skip("requires an AITER with MAGI-2's FlyDSL kernels (gemm_a6w6_4wave_host, mxfp6_a_store)")
 
 
 @pytest.mark.parametrize("fmt", ["mx8", "mx6"])

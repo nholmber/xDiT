@@ -1,23 +1,17 @@
 """A6W6 (MXFP6 activations and weights) GEMMs on AITER's FlyDSL 4-wave host GEMM, for the MAGI-2 linears
 that --gemm_quantization fp6 selects (rocm/options.py).
 
-The kernel (gemm_a6w6_4wave_host) and the FlyDSL helpers the MAGI-2 kernels share are on an AITER branch
-(nholmber/aiter post-attn-mono) that released AITER does not have yet. Until they land, that checkout must be
-at AITER_BRANCH_KERNELS (the deployment image mounts it there); its FlyDSL kernels directory is put first on
-the installed AITER's aiter.ops.flydsl.kernels path, so those modules (and only those) come from it.
-quant_mxfp6_gemm is the installed AITER's.
+Needs an AITER with the A6W6 host GEMM (gemm_a6w6_4wave_host, ROCm/aiter#8499) and the MXFP6 A store the fused
+gate/quant kernel writes with (mxfp6_a_store, the MAGI-2 branch stacked on it); available() says whether the
+installed AITER has both, and the runner refuses --gemm_quantization fp6 without them.
 
 Quality: MXFP6 linear_proj input and weights were checked at 100 steps with mxfp6_fake.py
 (visually the same video; below the bf16 run-to-run spread).
 """
-import os
 
 import torch
 
 _compiled = {}
-
-
-AITER_BRANCH_KERNELS = "/magi2/aiter-mk"
 
 
 def enabled() -> bool:
@@ -27,24 +21,18 @@ def enabled() -> bool:
     return options.get().quant("linear_proj")
 
 
+def available() -> bool:
+    """Whether the installed AITER has the A6W6 host GEMM and the MXFP6 A store."""
+    import importlib.util
+
+    try:
+        return all(importlib.util.find_spec(f"aiter.ops.flydsl.kernels.{m}") is not None
+                   for m in ("gemm_a6w6_4wave_host", "mxfp6_a_store"))
+    except ImportError:
+        return False
+
+
 def _kernels():
-    import aiter.jit.utils.chip_info as chip_info
-    import aiter.ops.flydsl.kernels as kpkg
-
-    if not hasattr(chip_info, "get_cdna4_num_xcds"):
-        # Newer AITER helper the branch's kernels import: gfx950 has 32 CUs per XCD.
-        def get_cdna4_num_xcds(cu_num=None):
-            cu_num = int(chip_info.get_cu_num() if cu_num is None else cu_num)
-            if cu_num <= 0 or cu_num % 32:
-                raise ValueError(f"CDNA4 CU count must be a positive multiple of 32, got {cu_num}")
-            return cu_num // 32
-
-        chip_info.get_cdna4_num_xcds = get_cdna4_num_xcds
-
-    root = AITER_BRANCH_KERNELS
-    kdir = os.path.join(root, "aiter", "ops", "flydsl", "kernels")
-    if kdir not in kpkg.__path__:
-        kpkg.__path__.insert(0, kdir)
     from aiter.ops.flydsl.kernels import gemm_a6w6_4wave_host as host
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
@@ -73,8 +61,8 @@ class A6W6Linear:
         assert self.N % 256 == 0 and self.K % 128 == 0, w.shape
         self.b, self.b_scale = aiter.quant_mxfp6_gemm(w[host.host_weight_order(self.N).to(w.device)].contiguous())
         self.kernel = _kernel(self.K)
-        self.ones = torch.ones(self.N, device=w.device)
-        self.dummy = torch.zeros(1, device=w.device)
+        # Columns / Tables / Partials: the host's bias, Q/K-prep and maxima operands, unused by a plain GEMM
+        self.unused = torch.zeros(1, device=w.device)
 
     def gemm(self, a, a_scale, m, out=None):
         import flydsl.expr as fx
@@ -82,7 +70,7 @@ class A6W6Linear:
         if out is None:
             out = torch.empty(m, self.N, dtype=torch.bfloat16, device=a.device)
         self._run(self.kernel, a.view(-1), self.b.view(-1), out.view(-1), a_scale.view(-1), self.b_scale.view(-1),
-                  self.ones, self.dummy, self.dummy, self.dummy, m, self.N,
+                  self.unused, self.unused, self.unused, m, self.N,
                   fx.Stream(torch.cuda.current_stream()))
         return out
 

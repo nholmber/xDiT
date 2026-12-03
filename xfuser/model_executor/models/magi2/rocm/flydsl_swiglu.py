@@ -6,14 +6,12 @@ Each thread takes 8 inputs (4 pairs) -> 4 outputs; the tensor is treated as flat
 """
 import torch
 
-from xfuser.model_executor.models.magi2.rocm import a6w6_linear as _a6w6
 
 _compiled = {}
 THREADS = 256
 
 
 def _build(alpha: float, limit: float):
-    _a6w6._kernels()  # aiter-mk FlyDSL helpers first on the path
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr import range_constexpr
