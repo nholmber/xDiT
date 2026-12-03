@@ -12,8 +12,8 @@ an xDiT CLI / config flag or is the best available kernel.
                         AITER_F8F6 | AITER_F6F6 | AITER_F6F4 | AITER_MXFP4
                                                      attention kernel and format (AITER = MHA v3, the
                                                      others MHA v4)
-    --gemm_quantization none | fp6                   fp6: A6W6 (MXFP6) linear_qkv and linear_proj, MXFP8
-                                                     MoE experts; none: bf16 everywhere
+    --gemm_quantization none | fp6                   fp6: A6W6 (MXFP6) linear_qkv and linear_proj, MXFP6
+                                                     (W6A6) MoE experts; none: bf16 everywhere
                                                      (QUANT_TARGETS; MAGI-2's split keeps split/merge
                                                      and the shared experts bf16)
     --use_parallel_vae                               turbo VAE windows decoded across the ranks
@@ -72,6 +72,9 @@ class Magi2Options:
     ep_size: int = 1
     # the ROCm kernels (on when available)
     fused_kernels: bool = False
+    # MoE expert format under --gemm_quantization fp6: "mxfp6" (W6A6 E2M3, flydsl_mhmoe_mx6.py) or "mxfp8"
+    # (flydsl_mhmoe_mx8.py, kept for comparison: same quality, 1.36 vs 1.03 ms per MoE call)
+    moe_format: str = "mxfp6"
 
     def quant(self, target: str) -> bool:
         assert target in QUANT_TARGETS, target
@@ -81,7 +84,9 @@ class Magi2Options:
     def moe_backend(self) -> str:
         if not self.fused_kernels:
             return "triton"
-        return "flydsl_mx8" if self.quant("moe_experts") else "flydsl2"
+        if not self.quant("moe_experts"):
+            return "flydsl2"
+        return "flydsl_mx6" if self.moe_format == "mxfp6" else "flydsl_mx8"
 
 
 _OPTIONS = Magi2Options()

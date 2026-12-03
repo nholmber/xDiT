@@ -305,12 +305,13 @@ class xFuserMagi2PreviewModel(xFuserModel):
         if rocm_vae.enabled():
             self._enable_parallel_vae()
 
-        if rocm_moe.backend() in ("flydsl2", "flydsl_mx8"):
+        if rocm_moe.backend() in ("flydsl2", "flydsl_mx8", "flydsl_mx6"):
             from xfuser.model_executor.models.magi2.model.magi2_preview import CoreMultiHeadMoE
 
             # Convert the expert weights to the fused kernel's layout (and release the bf16 originals) now,
             # before any activations, rather than inside the first step.
-            prep = rocm_moe.prepare if rocm_moe.backend() == "flydsl2" else rocm_moe.prepare_mx8
+            prep = {"flydsl2": rocm_moe.prepare, "flydsl_mx8": rocm_moe.prepare_mx8,
+                    "flydsl_mx6": rocm_moe.prepare_mx6}[rocm_moe.backend()]
             for module in self.pipe.model.modules():
                 if isinstance(module, CoreMultiHeadMoE) and module.has_real_moe_heads:
                     prep(module)

@@ -1,4 +1,4 @@
-"""MAGI-2's MXFP8 MoE weight prep (magi2/rocm/moe.py prepare_mx8): chunked over experts, bit for bit."""
+"""MAGI-2's MX MoE weight prep (magi2/rocm/moe.py prepare_mx8 / prepare_mx6): chunked over experts, bit for bit."""
 
 import os
 from types import SimpleNamespace
@@ -25,9 +25,11 @@ def _gfx950_with_kernels():
     a6w6_linear._kernels()
 
 
-def test_prepare_mx8_matches_one_shot_and_releases_bf16():
-    from xfuser.model_executor.models.magi2.rocm import flydsl_mhmoe_mx8 as mx8
+@pytest.mark.parametrize("fmt", ["mx8", "mx6"])
+def test_prepare_matches_one_shot_and_releases_bf16(fmt):
     from xfuser.model_executor.models.magi2.rocm import moe
+
+    mx8 = moe._mx_kernel(fmt)
 
     E, D, inter = moe.MX8_CHUNK * 2 + 32, 256, 1280  # two full chunks and a partial one
     torch.manual_seed(0)
@@ -36,11 +38,11 @@ def test_prepare_mx8_matches_one_shot_and_releases_bf16():
     expected = mx8.prepare(*w)
     module = SimpleNamespace(W_gate=torch.nn.Parameter(w[0].clone()), W_up=torch.nn.Parameter(w[1].clone()),
                              W_down=torch.nn.Parameter(w[2].clone()))
-    moe.prepare_mx8(module)
-    assert len(module._mx8) == 4
+    moe.prepare_mx8(module, fmt)
+    assert len(module._mx8) == len(expected)
     for got, ref in zip(module._mx8, expected):
         assert got.shape == ref.shape and got.dtype == ref.dtype
         assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
     assert all(getattr(module, n).numel() == 0 for n in ("W_gate", "W_up", "W_down"))
-    moe.prepare_mx8(module)  # a second call keeps the prepared weights
+    moe.prepare_mx8(module, fmt)  # a second call keeps the prepared weights
     assert torch.equal(module._mx8[0].view(torch.uint8), expected[0].view(torch.uint8))

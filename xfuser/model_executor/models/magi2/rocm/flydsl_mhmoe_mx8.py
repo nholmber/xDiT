@@ -1,4 +1,4 @@
-"""MAGI-2 multi-head MoE in MXFP8, one fused FlyDSL kernel (MoE experts under --gemm_quantization fp6).
+"""MAGI-2 multi-head MoE in MXFP8, one fused FlyDSL kernel (moe_format "mxfp8"; MXFP6, flydsl_mhmoe_mx6.py, is the default).
 
 One workgroup (4 waves) per 64-row block of one flattened head*expert expert, rows in routing-sort order,
 on gfx950's scaled MFMA (v_mfma_scale_f32_16x16x128_f8f6f4):

@@ -2804,7 +2804,7 @@ class CoreMultiHeadMoE(nn.Module):
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_heads = x_heads.size(1)
         if (
-            _rocm_moe.backend() in ("flydsl_mx8", "flydsl2")
+            _rocm_moe.backend() in ("flydsl_mx8", "flydsl_mx6", "flydsl2")
             and self.config.score_func == "sigmoid"
             and self.config.route_norm
         ):
@@ -2878,6 +2878,8 @@ class CoreMultiHeadMoE(nn.Module):
             topk_probs, topk_indices = self._route(x_heads)
             if _rocm_moe.backend() == "flydsl_mx8":
                 out = _rocm_moe.flydsl_mx8_mh_moe(self, x_heads, topk_probs, topk_indices)
+            elif _rocm_moe.backend() == "flydsl_mx6":
+                out = _rocm_moe.flydsl_mx6_mh_moe(self, x_heads, topk_probs, topk_indices)
             elif _rocm_moe.backend() == "flydsl2":
                 out = _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
             else:
@@ -2900,6 +2902,8 @@ class CoreMultiHeadMoE(nn.Module):
         topk_probs, topk_indices = self._route(x_heads)
         if _rocm_moe.backend() == "flydsl_mx8":
             return _rocm_moe.flydsl_mx8_mh_moe(self, x_heads, topk_probs, topk_indices)
+        if _rocm_moe.backend() == "flydsl_mx6":
+            return _rocm_moe.flydsl_mx6_mh_moe(self, x_heads, topk_probs, topk_indices)
         if _rocm_moe.backend() == "flydsl2":
             return _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
         return self._flash_forward(x_heads, topk_probs, topk_indices)
