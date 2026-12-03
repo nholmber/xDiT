@@ -72,21 +72,13 @@ class Magi2Options:
     ep_size: int = 1
     # the ROCm kernels (on when available)
     fused_kernels: bool = False
-    # MoE expert format under --gemm_quantization fp6: "mxfp6" (W6A6 E2M3, flydsl_mhmoe_mx6.py) or "mxfp8"
-    # (flydsl_mhmoe_mx8.py, kept for comparison: same quality, 1.36 vs 1.03 ms per MoE call)
+    # MoE expert format under --gemm_quantization fp6 (AITER's one-stage fused MoE): "mxfp6" (W6A6 E2M3) or "mxfp8"
+    # (kept for comparison: same quality, 1.36 vs 1.03 ms per MoE call)
     moe_format: str = "mxfp6"
 
     def quant(self, target: str) -> bool:
         assert target in QUANT_TARGETS, target
         return target in self.quantized
-
-    @property
-    def moe_backend(self) -> str:
-        if not self.fused_kernels:
-            return "triton"
-        if not self.quant("moe_experts"):
-            return "flydsl2"
-        return "flydsl_mx6" if self.moe_format == "mxfp6" else "flydsl_mx8"
 
 
 _OPTIONS = Magi2Options()

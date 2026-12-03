@@ -10,7 +10,7 @@ head, and the permute/reshape/head-offset copies that build the MoE kernels' inp
     topk_ids[s*H + h, k] = chosen_k + h * E                     flattened head*expert id, int32
     topk_w  [s*H + h, k] = weight_k                             fp32
 
-which is exactly what rocm/flydsl_mhmoe_mx8.py / flydsl_mhmoe_v2.py (and AITER fused_moe) take. Semantics are
+which is exactly what AITER's one-stage fused MoE (aiter.ops.flydsl.fused_moe_onestage) and fused_moe take. Semantics are
 flash_mh_moe/route.py::compute_topk_probs_and_indices(score_func="sigmoid", expert_bias, route_norm) times
 route_scale (and AITER biased_grouped_topk(..., 1, 1, True, route_scale)).
 

@@ -2804,13 +2804,13 @@ class CoreMultiHeadMoE(nn.Module):
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_heads = x_heads.size(1)
         if (
-            _rocm_moe.backend() in ("flydsl_mx8", "flydsl_mx6", "flydsl2")
+            _rocm_moe.backend() == "fused"
             and self.config.score_func == "sigmoid"
             and self.config.route_norm
         ):
             # One FlyDSL launch (rocm/flydsl_router.py): fp32-accurate logits, sigmoid, top-k on score + bias,
-            # renorm x route_scale, written flat ([S*H, K] weights / flattened head*expert ids) as the FlyDSL MoE
-            # kernels take them.
+            # renorm x route_scale, written flat ([S*H, K] weights / flattened head*expert ids) as AITER's
+            # one-stage fused MoE takes them.
             from xfuser.model_executor.models.magi2.rocm import flydsl_router as _rocm_router
 
             ids, w = _rocm_router.route(x_heads, self.gate, self.router.expert_bias.view(num_heads, self.num_experts),
@@ -2876,12 +2876,8 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
-            if _rocm_moe.backend() == "flydsl_mx8":
-                out = _rocm_moe.flydsl_mx8_mh_moe(self, x_heads, topk_probs, topk_indices)
-            elif _rocm_moe.backend() == "flydsl_mx6":
-                out = _rocm_moe.flydsl_mx6_mh_moe(self, x_heads, topk_probs, topk_indices)
-            elif _rocm_moe.backend() == "flydsl2":
-                out = _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
+            if _rocm_moe.backend() == "fused":
+                out = _rocm_moe.fused_mh_moe(self, x_heads, topk_probs, topk_indices)
             else:
                 out = self._flash_forward(x_heads, topk_probs, topk_indices)
         else:
@@ -2900,12 +2896,8 @@ class CoreMultiHeadMoE(nn.Module):
         if not self.has_real_moe_heads:
             return torch.zeros_like(x_heads)
         topk_probs, topk_indices = self._route(x_heads)
-        if _rocm_moe.backend() == "flydsl_mx8":
-            return _rocm_moe.flydsl_mx8_mh_moe(self, x_heads, topk_probs, topk_indices)
-        if _rocm_moe.backend() == "flydsl_mx6":
-            return _rocm_moe.flydsl_mx6_mh_moe(self, x_heads, topk_probs, topk_indices)
-        if _rocm_moe.backend() == "flydsl2":
-            return _rocm_moe.flydsl2_mh_moe(self, x_heads, topk_probs, topk_indices)
+        if _rocm_moe.backend() == "fused":
+            return _rocm_moe.fused_mh_moe(self, x_heads, topk_probs, topk_indices)
         return self._flash_forward(x_heads, topk_probs, topk_indices)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

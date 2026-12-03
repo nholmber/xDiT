@@ -78,9 +78,12 @@ def _magi2_options(config, size: tuple, world: int, moe_heads: int):
     elif spec.is_pure("fp6"):
         from xfuser.model_executor.models.magi2.rocm import a6w6_linear
 
-        if opts.rocm() and not a6w6_linear.available():
-            raise ValueError("MAGI-2 --gemm_quantization fp6 needs an AITER with the A6W6 host GEMM and the MXFP6 A "
-                             "store (aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host, mxfp6_a_store)")
+        from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
+
+        if opts.rocm() and not (a6w6_linear.available() and rocm_moe.available()):
+            raise ValueError("MAGI-2 --gemm_quantization fp6 needs an AITER with the A6W6 host GEMM, the MXFP6 A store "
+                             "and the one-stage fused MoE (aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host, "
+                             "mxfp6_a_store, aiter.ops.flydsl.fused_moe_onestage)")
         # xDiT's high-precision target overrides (--gemm_config) need a tiered low=fp4 profile, which MAGI-2
         # does not run; fp6 takes the model's own split.
         quantized = frozenset(opts.QUANT_TARGETS) - opts.DEFAULT_HIGH_PRECISION
@@ -300,6 +303,7 @@ class xFuserMagi2PreviewModel(xFuserModel):
 
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
         from xfuser.model_executor.models.magi2.rocm import moe as rocm_moe
+        from xfuser.model_executor.models.magi2.rocm.options import rocm as opts_rocm
         from xfuser.model_executor.models.magi2.rocm import vae as rocm_vae
 
         if runtime_state_is_initialized():
@@ -310,16 +314,17 @@ class xFuserMagi2PreviewModel(xFuserModel):
         if rocm_vae.enabled():
             self._enable_parallel_vae()
 
-        if rocm_moe.backend() in ("flydsl2", "flydsl_mx8", "flydsl_mx6"):
+        if rocm_moe.backend() != "fused" and opts_rocm():
+            log("MAGI-2: the installed AITER has no one-stage fused MoE (aiter.ops.flydsl.fused_moe_onestage); "
+                "the MoE runs the Triton reference kernel")
+        if rocm_moe.backend() == "fused":
             from xfuser.model_executor.models.magi2.model.magi2_preview import CoreMultiHeadMoE
 
             # Convert the expert weights to the fused kernel's layout (and release the bf16 originals) now,
             # before any activations, rather than inside the first step.
-            prep = {"flydsl2": rocm_moe.prepare, "flydsl_mx8": rocm_moe.prepare_mx8,
-                    "flydsl_mx6": rocm_moe.prepare_mx6}[rocm_moe.backend()]
             for module in self.pipe.model.modules():
                 if isinstance(module, CoreMultiHeadMoE) and module.has_real_moe_heads:
-                    prep(module)
+                    rocm_moe.prepare(module)
 
     def _set_eval_mode(self) -> None:
         self.pipe.model.eval()
